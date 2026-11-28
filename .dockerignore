@@ -1,0 +1,17 @@
+.git
+.gitignore
+node_modules
+dist
+.next
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.local
+.DS_Store
+*.tsbuildinfo
+next-env.d.ts
+contracts
+IDEA_*.md
+STRATEGY_*.md
+AUDIT_*.md

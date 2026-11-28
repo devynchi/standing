@@ -1,0 +1,24 @@
+{
+  "name": "standing",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@9.15.9",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "pnpm -r --if-present build",
+    "contracts:build": "cd contracts && forge build",
+    "contracts:sim": "cd contracts && forge test -vv",
+    "standing:sim": "pnpm --filter @standing/sim sim",
+    "sim": "pnpm contracts:sim && pnpm standing:sim",
+    "api:dev": "pnpm --filter @standing/api dev",
+    "web:dev": "pnpm --filter @standing/web dev",
+    "indexer:run": "pnpm --filter @standing/indexer start",
+    "seed": "pnpm --filter @standing/api seed"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.3"
+  }
+}

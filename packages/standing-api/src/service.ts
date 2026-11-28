@@ -1,0 +1,2004 @@
+import { randomBytes } from "node:crypto";
+import {
+  createPublicClient,
+  getAddress,
+  http,
+  keccak256,
+  toBytes,
+  verifyTypedData,
+  type Hex,
+} from "viem";
+import { bsc } from "viem/chains";
+import { z } from "zod";
+import {
+  AgentIdSchema,
+  BINANCE_AGENT_ID_ABI,
+  BINANCE_AGENT_ID_CONTRACT,
+  Bytes32Schema,
+  CLAIM_NONCE_TTL_SECONDS,
+  ClaimNonceRequestSchema,
+  ClaimVerifyRequestSchema,
+  CreateWatchRequestSchema,
+  DEFAULT_DISCLAIMER,
+  EthereumAddressSchema,
+  FleetProfilePayloadSchema,
+  GradeSchema,
+  HexSignatureSchema,
+  MAX_LIST_LIMIT,
+  REASON_CODE_DESCRIPTIONS,
+  REPORT_TTL_SECONDS,
+  STANDING_EIP712_DOMAIN,
+  STANDING_REPORT_VERSION,
+  StandingError,
+  TxHashSchema,
+  ZERO_ADDRESS,
+  assertPrecondition,
+  buildLinkAgentTypedData,
+  canonicalizeJson,
+  computeAgentKey,
+  computeLinkAgentTypedDataHash,
+  computeProfileHash,
+  daysBetweenIso,
+  evaluateStandingScore,
+  generateApiKey,
+  generateId,
+  generateNonce,
+  getMethodologySpec,
+  serializeLinkAgentTypedData,
+  sha256Bytes32,
+  signReport,
+  verifyLinkAgentSignature,
+  verifyReport,
+  type AgentAddressRecord,
+  type AgentRecord,
+  type Bytes32,
+  type ClaimNonceResponse,
+  type ClaimRecord,
+  type ClaimVerifyResponse,
+  type ConductEventRecord,
+  type Coverage,
+  type DataFreshness,
+  type EthereumAddress,
+  type EvidenceItem,
+  type FleetAgentRecord,
+  type FreeScoreSummary,
+  type Grade,
+  type KeyRing,
+  type MethodologySpec,
+  type OnchainAnchor,
+  type PaymentRecord,
+  type ReasonCode,
+  type ReportCheckRecord,
+  type ReportPurchaseRecord,
+  type ReportV1,
+  type ReportVerifyResult,
+  type ScoringEvidenceInput,
+  type StandingKeysDocument,
+  type StatsProof,
+  type StorageAdapter,
+  type Subscores,
+  type SybilPaymentSample,
+  type UnsignedReportV1,
+  type WalletStats,
+  type WatchEntry,
+  type X402Challenge,
+} from "@standing/core";
+import {
+  signSessionToken,
+  type AuthenticatedPrincipal,
+} from "./auth.js";
+import type { ApiConfig } from "./config.js";
+import {
+  buildX402Challenge,
+  type PaymentVerifier,
+} from "./payment-verifier.js";
+
+const REPORT_CACHE_MS = 3_600_000;
+const DAY_MS = 86_400_000;
+const NINETY_DAYS_MS = 90 * DAY_MS;
+const MAX_STORED_EVENTS_READ = 1000;
+const MAX_DIRECTORY_SCAN = 500;
+const MAX_MANDATE_ACTIONS = 32;
+
+export const STANDING_MANDATE_TYPES = {
+  StandingMandate: [
+    { name: "wallet", type: "address" },
+    { name: "agentId", type: "uint256" },
+    { name: "title", type: "string" },
+    { name: "maxPerJobUsd", type: "uint256" },
+    { name: "maxMonthlyUsd", type: "uint256" },
+    { name: "allowedActionsHash", type: "bytes32" },
+    { name: "expiresAt", type: "uint256" },
+  ],
+} as const;
+
+export interface AgentIdOwnershipResult {
+  verified: boolean;
+  agentId: string | null;
+  balance: number;
+  multipleAgentIds: boolean;
+  tokenUri: string | null;
+}
+
+export interface AgentIdVerifier {
+  verifyOwnership(
+    address: EthereumAddress,
+    expectedAgentId?: string
+  ): Promise<AgentIdOwnershipResult>;
+}
+
+export interface BscAgentIdRpcClient {
+  readBalanceOf(owner: EthereumAddress): Promise<bigint>;
+  readOwnerOf(tokenId: bigint): Promise<EthereumAddress>;
+  readTokenOfOwnerByIndex(owner: EthereumAddress, index: bigint): Promise<bigint>;
+  readTokenUri(tokenId: bigint): Promise<string | null>;
+}
+
+export class BscAgentIdVerifier implements AgentIdVerifier {
+  private readonly rpcClient: BscAgentIdRpcClient;
+  private readonly storage?: StorageAdapter;
+
+  public constructor(params: {
+    bscRpcUrl?: string;
+    rpcClient?: BscAgentIdRpcClient;
+    storage?: StorageAdapter;
+  }) {
+    this.storage = params.storage;
+    if (params.rpcClient !== undefined) {
+      this.rpcClient = params.rpcClient;
+    } else {
+      assertPrecondition(
+        params.bscRpcUrl !== undefined && params.bscRpcUrl.length > 0,
+        "bscRpcUrl or rpcClient is required"
+      );
+      const client = createPublicClient({
+        chain: bsc,
+        transport: http(params.bscRpcUrl),
+      });
+      this.rpcClient = {
+        readBalanceOf: async (owner) =>
+          (await client.readContract({
+            address: BINANCE_AGENT_ID_CONTRACT,
+            abi: BINANCE_AGENT_ID_ABI,
+            functionName: "balanceOf",
+            args: [getAddress(owner)],
+          })) as bigint,
+        readOwnerOf: async (tokenId) => {
+          const owner = (await client.readContract({
+            address: BINANCE_AGENT_ID_CONTRACT,
+            abi: BINANCE_AGENT_ID_ABI,
+            functionName: "ownerOf",
+            args: [tokenId],
+          })) as `0x${string}`;
+          return owner.toLowerCase() as EthereumAddress;
+        },
+        readTokenOfOwnerByIndex: async (owner, index) =>
+          (await client.readContract({
+            address: BINANCE_AGENT_ID_CONTRACT,
+            abi: BINANCE_AGENT_ID_ABI,
+            functionName: "tokenOfOwnerByIndex",
+            args: [getAddress(owner), index],
+          })) as bigint,
+        readTokenUri: async (tokenId) => {
+          try {
+            return (await client.readContract({
+              address: BINANCE_AGENT_ID_CONTRACT,
+              abi: BINANCE_AGENT_ID_ABI,
+              functionName: "tokenURI",
+              args: [tokenId],
+            })) as string;
+          } catch {
+            return null;
+          }
+        },
+      };
+    }
+  }
+
+  public async verifyOwnership(
+    address: EthereumAddress,
+    expectedAgentId?: string
+  ): Promise<AgentIdOwnershipResult> {
+    const normalized = address.toLowerCase() as EthereumAddress;
+    let balanceBig: bigint;
+    try {
+      balanceBig = await this.rpcClient.readBalanceOf(normalized);
+    } catch {
+      return {
+        verified: false,
+        agentId: null,
+        balance: 0,
+        multipleAgentIds: false,
+        tokenUri: null,
+      };
+    }
+
+    if (balanceBig <= 0n) {
+      return {
+        verified: false,
+        agentId: null,
+        balance: 0,
+        multipleAgentIds: false,
+        tokenUri: null,
+      };
+    }
+
+    const balance = balanceBig > 1000n ? 1000 : Number(balanceBig);
+    const multipleAgentIds = balanceBig > 1n;
+
+    let resolvedId: bigint | null = null;
+    if (expectedAgentId !== undefined) {
+      try {
+        const candidateId = BigInt(expectedAgentId);
+        const owner = await this.rpcClient.readOwnerOf(candidateId);
+        if (owner.toLowerCase() !== normalized) {
+          return {
+            verified: false,
+            agentId: null,
+            balance,
+            multipleAgentIds,
+            tokenUri: null,
+          };
+        }
+        resolvedId = candidateId;
+      } catch {
+        return {
+          verified: false,
+          agentId: null,
+          balance,
+          multipleAgentIds,
+          tokenUri: null,
+        };
+      }
+    } else {
+      try {
+        resolvedId = await this.rpcClient.readTokenOfOwnerByIndex(normalized, 0n);
+      } catch {
+        const stored = this.storage?.getAgentByAddress(normalized);
+        if (stored !== null && stored !== undefined) {
+          try {
+            const candidateId = BigInt(stored.agentId);
+            const owner = await this.rpcClient.readOwnerOf(candidateId);
+            if (owner.toLowerCase() === normalized) {
+              resolvedId = candidateId;
+            }
+          } catch {
+            resolvedId = null;
+          }
+        }
+      }
+    }
+
+    if (resolvedId === null) {
+      return {
+        verified: false,
+        agentId: null,
+        balance,
+        multipleAgentIds,
+        tokenUri: null,
+      };
+    }
+
+    const tokenUri = await this.rpcClient.readTokenUri(resolvedId);
+    return {
+      verified: true,
+      agentId: resolvedId.toString(),
+      balance,
+      multipleAgentIds,
+      tokenUri,
+    };
+  }
+}
+
+export class DemoAwareAgentIdVerifier implements AgentIdVerifier {
+  private readonly storage: StorageAdapter;
+  private readonly primary?: AgentIdVerifier;
+  private readonly demoMode: boolean;
+
+  public constructor(params: {
+    storage: StorageAdapter;
+    primary?: AgentIdVerifier;
+    demoMode: boolean;
+  }) {
+    this.storage = params.storage;
+    this.primary = params.primary;
+    this.demoMode = params.demoMode;
+  }
+
+  public async verifyOwnership(
+    address: EthereumAddress,
+    expectedAgentId?: string
+  ): Promise<AgentIdOwnershipResult> {
+    const normalized = address.toLowerCase() as EthereumAddress;
+    if (this.demoMode) {
+      const existing =
+        expectedAgentId !== undefined
+          ? this.storage.getAgentByAgentId(expectedAgentId)
+          : this.storage.getAgentByAddress(normalized);
+      if (
+        existing !== null &&
+        existing.address.toLowerCase() === normalized &&
+        existing.status !== "suspended"
+      ) {
+        return {
+          verified: true,
+          agentId: existing.agentId,
+          balance: 1,
+          multipleAgentIds: false,
+          tokenUri: existing.tokenUri,
+        };
+      }
+    }
+
+    if (this.primary !== undefined) {
+      return this.primary.verifyOwnership(normalized, expectedAgentId);
+    }
+
+    return {
+      verified: false,
+      agentId: null,
+      balance: 0,
+      multipleAgentIds: false,
+      tokenUri: null,
+    };
+  }
+}
+
+export const DirectoryFilterQuerySchema = z.object({
+  q: z.string().max(128).optional(),
+  search: z.string().max(128).optional(),
+  minScore: z.coerce.number().int().min(300).max(850).optional(),
+  maxScore: z.coerce.number().int().min(300).max(850).optional(),
+  grade: GradeSchema.optional(),
+  status: z.enum(["unclaimed", "claimed", "flagged", "suspended"]).optional(),
+  minVolume: z.coerce.number().finite().nonnegative().optional(),
+  minAgeDays: z.coerce.number().finite().nonnegative().optional(),
+  limit: z.coerce.number().int().min(1).max(MAX_LIST_LIMIT).default(25),
+  offset: z.coerce.number().int().min(0).max(10000).default(0),
+});
+
+export type DirectoryFilterQuery = z.infer<typeof DirectoryFilterQuerySchema>;
+
+export const RegisterFleetRequestSchema = z.object({
+  name: z.string().min(1).max(128),
+  description: z.string().max(1024).default(""),
+  capabilities: z.array(z.string().min(1).max(64)).max(32).default([]),
+  endpointUrl: z.string().max(512).optional(),
+  executorAddress: EthereumAddressSchema.optional(),
+  mandateHash: Bytes32Schema.optional(),
+  version: z.string().min(1).max(32).default("1"),
+  salt: Bytes32Schema.optional(),
+  registerTxHash: TxHashSchema.optional(),
+});
+
+export type RegisterFleetRequest = z.infer<typeof RegisterFleetRequestSchema>;
+
+export const PublishMandateRequestSchema = z.object({
+  title: z.string().min(1).max(128),
+  maxPerJobUsd: z.coerce.number().int().nonnegative().max(10_000_000),
+  maxMonthlyUsd: z.coerce.number().int().nonnegative().max(100_000_000),
+  allowedActions: z.array(z.string().min(1).max(64)).min(1).max(MAX_MANDATE_ACTIONS),
+  executorAddress: EthereumAddressSchema.optional(),
+  expiresAt: z.coerce.number().int().positive(),
+  signature: HexSignatureSchema,
+});
+
+export type PublishMandateRequest = z.infer<typeof PublishMandateRequestSchema>;
+
+export interface ReportPreview {
+  reportId: string;
+  version: typeof STANDING_REPORT_VERSION;
+  subject: ReportV1["subject"];
+  issuedAt: string;
+  expiresAt: string;
+  methodologyVersion: string;
+  score: number;
+  grade: Grade;
+  confidence: number;
+  exposureLimit: ReportV1["exposureLimit"];
+  reasonCodes: ReasonCode[];
+  dataFreshness: DataFreshness;
+  disclaimer: string;
+  onchainAnchor?: OnchainAnchor;
+  paymentRequired: boolean;
+  paymentChallenge: X402Challenge;
+  demoMode: boolean;
+}
+
+export interface AgentDirectoryItem {
+  agent: AgentRecord;
+  agentName?: string;
+  summary: FreeScoreSummary | null;
+  walletStats: WalletStats | null;
+  fleetCount: number;
+  volumeUsd: number;
+  ageDays: number;
+  isDemo: boolean;
+}
+
+export interface AgentProfileResponse {
+  agent: AgentRecord;
+  agentName?: string;
+  summary: FreeScoreSummary;
+  subscores: Subscores;
+  coverage: Coverage;
+  reasonCodes: ReasonCode[];
+  dataFreshness: DataFreshness;
+  walletStats: WalletStats | null;
+  linkedAddresses: AgentAddressRecord[];
+  fleetAgents: FleetAgentRecord[];
+  conductEvents: ConductEventRecord[];
+  evidence: EvidenceItem[];
+  onchainAnchor?: OnchainAnchor;
+  latestReportId: string;
+  isDemo: boolean;
+}
+
+export interface WatchlistItemView {
+  entry: WatchEntry;
+  agentName?: string;
+  currentScore: number | null;
+  currentGrade: Grade | null;
+  alertTriggered: boolean;
+}
+
+export interface ChecklistItem {
+  id: string;
+  title: string;
+  completed: boolean;
+  impact: string;
+  detail: string;
+}
+
+export interface DashboardResponse {
+  principal: {
+    agentId: string;
+    address: EthereumAddress;
+    authMethod: "session" | "api_key";
+  };
+  agent: AgentRecord;
+  summary: FreeScoreSummary;
+  subscores: Subscores;
+  walletStats: WalletStats | null;
+  fleetAgents: FleetAgentRecord[];
+  watchlist: WatchlistItemView[];
+  claimsCount: number;
+  checklist: ChecklistItem[];
+  mandate: {
+    published: boolean;
+    mandateHash?: Bytes32;
+    title?: string;
+    publishedAt?: string;
+  };
+  mandateTypedDataTemplate: {
+    domain: typeof STANDING_EIP712_DOMAIN;
+    types: typeof STANDING_MANDATE_TYPES;
+    primaryType: "StandingMandate";
+  };
+  isDemo: boolean;
+}
+
+export type PaidReportOutcome =
+  | {
+      status: "payment_required";
+      reportId: string;
+      challenge: X402Challenge;
+    }
+  | {
+      status: "paid";
+      report: ReportV1;
+      payment: PaymentRecord;
+      purchase: ReportPurchaseRecord;
+      confirmations: number;
+    };
+
+function parseJsonSafe(raw: string): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+  }
+  return {};
+}
+
+function extractAgentNameFromAgent(
+  agent: AgentRecord,
+  latestReport: ReportV1 | null,
+  fleetAgents: readonly FleetAgentRecord[]
+): string | undefined {
+  if (latestReport?.subject.agentName !== undefined) {
+    return latestReport.subject.agentName;
+  }
+  if (agent.tokenUri !== null && agent.tokenUri.startsWith("standing-demo://")) {
+    const rest = agent.tokenUri.slice("standing-demo://".length).split("?")[0];
+    if (rest !== undefined && rest.length > 0) {
+      return rest;
+    }
+  }
+  const firstFleet = fleetAgents[0];
+  if (firstFleet !== undefined) {
+    return firstFleet.name;
+  }
+  return undefined;
+}
+
+function isDemoRecord(agent: AgentRecord, storage: StorageAdapter): boolean {
+  if (agent.tokenUri !== null && agent.tokenUri.startsWith("standing-demo://")) {
+    return true;
+  }
+  const checkpoint = storage.getIndexerCheckpoint("demo_mode_seeded");
+  return checkpoint !== null;
+}
+
+function toFreeScoreSummary(
+  report: ReportV1,
+  agentName?: string
+): FreeScoreSummary {
+  const resolvedName = agentName ?? report.subject.agentName;
+  return {
+    agentId: report.subject.agentId,
+    address: report.subject.address,
+    ...(report.subject.agentKey !== undefined
+      ? { agentKey: report.subject.agentKey }
+      : {}),
+    ...(resolvedName !== undefined ? { agentName: resolvedName } : {}),
+    score: report.score,
+    grade: report.grade,
+    confidence: report.confidence,
+    exposureLimit: {
+      perJobUsd: report.exposureLimit.perJobUsd,
+      monthlyUsd: report.exposureLimit.monthlyUsd,
+    },
+    reasonCodes: report.reasonCodes,
+    updatedAt: report.issuedAt,
+    reportUrl: `/v1/agents/${report.subject.agentId}/report`,
+    ...(report.onchainAnchor !== undefined
+      ? { onchainAnchor: report.onchainAnchor }
+      : {}),
+  };
+}
+
+export class StandingService {
+  public readonly storage: StorageAdapter;
+  public readonly keyRing: KeyRing;
+  public readonly paymentVerifier: PaymentVerifier;
+  public readonly agentIdVerifier: AgentIdVerifier;
+  public readonly config: ApiConfig;
+
+  public constructor(params: {
+    storage: StorageAdapter;
+    keyRing: KeyRing;
+    paymentVerifier: PaymentVerifier;
+    agentIdVerifier: AgentIdVerifier;
+    config: ApiConfig;
+  }) {
+    this.storage = params.storage;
+    this.keyRing = params.keyRing;
+    this.paymentVerifier = params.paymentVerifier;
+    this.agentIdVerifier = params.agentIdVerifier;
+    this.config = params.config;
+  }
+
+  public isDemoMode(): boolean {
+    if (this.config.demoMode) {
+      return true;
+    }
+    return this.storage.getIndexerCheckpoint("demo_mode_seeded") !== null;
+  }
+
+  public getWellKnownKeys(nowIso?: string): StandingKeysDocument {
+    return this.keyRing.toWellKnownDocument(nowIso);
+  }
+
+  public getMethodology(): MethodologySpec {
+    return getMethodologySpec();
+  }
+
+  public getStatsProof(nowIso?: string): StatsProof & { demoMode: boolean } {
+    const proof = this.storage.getStatsProof(nowIso);
+    return {
+      ...proof,
+      demoMode: this.isDemoMode(),
+    };
+  }
+
+  public resolveAgent(identifier: string): AgentRecord | null {
+    const trimmed = identifier.trim();
+    if (trimmed.length === 0 || trimmed.length > 128) {
+      return null;
+    }
+    if (/^\d+$/.test(trimmed)) {
+      return this.storage.getAgentByAgentId(trimmed);
+    }
+    if (/^0x[0-9a-fA-F]{40}$/.test(trimmed)) {
+      return this.storage.getAgentByAddress(
+        trimmed.toLowerCase() as EthereumAddress
+      );
+    }
+    const needle = trimmed.toLowerCase();
+    const entries = this.storage.listAgents({ limit: MAX_LIST_LIMIT, offset: 0 });
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      if (entry === undefined) {
+        continue;
+      }
+      const reportName = entry.latestReport?.subject.agentName?.toLowerCase();
+      if (reportName === needle) {
+        return entry.agent;
+      }
+      if (
+        entry.agent.tokenUri !== null &&
+        entry.agent.tokenUri.toLowerCase() === `standing-demo://${needle}`
+      ) {
+        return entry.agent;
+      }
+    }
+    return null;
+  }
+
+  public listAgents(rawQuery: Record<string, unknown> = {}): {
+    agents: AgentDirectoryItem[];
+    total: number;
+    limit: number;
+    offset: number;
+    demoMode: boolean;
+  } {
+    const query = DirectoryFilterQuerySchema.parse(rawQuery);
+    const searchTerm = (query.q ?? query.search ?? "").trim().toLowerCase();
+    const nowIso = new Date().toISOString();
+
+    const allEntries = this.storage.listAgents({
+      status: query.status,
+      limit: MAX_LIST_LIMIT,
+      offset: 0,
+    });
+    const scanLimit = Math.min(allEntries.length, MAX_DIRECTORY_SCAN);
+    const filtered: AgentDirectoryItem[] = [];
+
+    for (let i = 0; i < scanLimit; i += 1) {
+      const entry = allEntries[i];
+      if (entry === undefined) {
+        continue;
+      }
+      const fleetAgents = this.storage.listFleetAgentsByAgentId(entry.agent.agentId);
+      const agentName = extractAgentNameFromAgent(
+        entry.agent,
+        entry.latestReport,
+        fleetAgents
+      );
+      const walletStats = this.storage.getWalletStats(entry.agent.address);
+      const volumeUsd =
+        walletStats !== null
+          ? walletStats.inboundUsd + walletStats.outboundUsd
+          : 0;
+      const ageAnchor = walletStats?.firstTxAt ?? entry.agent.createdAt;
+      const ageDays = Math.floor(daysBetweenIso(ageAnchor, nowIso));
+
+      if (searchTerm.length > 0) {
+        const matchesId = entry.agent.agentId.toLowerCase().includes(searchTerm);
+        const matchesAddr = entry.agent.address.toLowerCase().includes(searchTerm);
+        const matchesName =
+          agentName !== undefined && agentName.toLowerCase().includes(searchTerm);
+        if (!matchesId && !matchesAddr && !matchesName) {
+          continue;
+        }
+      }
+
+      if (query.minScore !== undefined) {
+        if (entry.latestReport === null || entry.latestReport.score < query.minScore) {
+          continue;
+        }
+      }
+      if (query.maxScore !== undefined) {
+        if (entry.latestReport === null || entry.latestReport.score > query.maxScore) {
+          continue;
+        }
+      }
+      if (query.grade !== undefined) {
+        if (entry.latestReport === null || entry.latestReport.grade !== query.grade) {
+          continue;
+        }
+      }
+      if (query.minVolume !== undefined && volumeUsd < query.minVolume) {
+        continue;
+      }
+      if (query.minAgeDays !== undefined && ageDays < query.minAgeDays) {
+        continue;
+      }
+
+      const summary =
+        entry.latestReport !== null
+          ? toFreeScoreSummary(entry.latestReport, agentName)
+          : null;
+
+      filtered.push({
+        agent: entry.agent,
+        ...(agentName !== undefined ? { agentName } : {}),
+        summary,
+        walletStats,
+        fleetCount: entry.fleetCount,
+        volumeUsd,
+        ageDays,
+        isDemo: isDemoRecord(entry.agent, this.storage),
+      });
+    }
+
+    const total = filtered.length;
+    const paged = filtered.slice(query.offset, query.offset + query.limit);
+
+    return {
+      agents: paged,
+      total,
+      limit: query.limit,
+      offset: query.offset,
+      demoMode: this.isDemoMode(),
+    };
+  }
+
+  private getLatestAuthorityAuditSignals(agentId: string): {
+    mandatePublished: boolean;
+    mandateSignatureValid: boolean;
+    mandateHash?: Bytes32;
+    mandateTitle?: string;
+    mandatePublishedAt?: string;
+    scopedExecutorDelegation: boolean;
+    revokedExecutorCleanly: boolean;
+  } {
+    const logs = this.storage.listAuditLogs(MAX_LIST_LIMIT);
+    let mandatePublished = false;
+    let mandateSignatureValid = false;
+    let mandateHash: Bytes32 | undefined;
+    let mandateTitle: string | undefined;
+    let mandatePublishedAt: string | undefined;
+    let scopedExecutorDelegation = false;
+    let revokedExecutorCleanly = false;
+
+    for (let i = 0; i < logs.length; i += 1) {
+      const log = logs[i];
+      if (log === undefined || log.targetId !== agentId) {
+        continue;
+      }
+      const meta = parseJsonSafe(log.metadataJson);
+      if (log.action === "mandate_published" && !mandatePublished) {
+        mandatePublished = true;
+        mandateSignatureValid = meta["signatureValid"] === true;
+        if (typeof meta["mandateHash"] === "string") {
+          mandateHash = meta["mandateHash"] as Bytes32;
+        }
+        if (typeof meta["title"] === "string") {
+          mandateTitle = meta["title"];
+        }
+        mandatePublishedAt = log.createdAt;
+      } else if (log.action === "authority_signals") {
+        if (meta["scopedExecutorDelegation"] === true) {
+          scopedExecutorDelegation = true;
+        }
+        if (meta["revokedExecutorCleanly"] === true) {
+          revokedExecutorCleanly = true;
+        }
+      }
+    }
+
+    const fleetAgents = this.storage.listFleetAgentsByAgentId(agentId);
+    for (let i = 0; i < fleetAgents.length; i += 1) {
+      const fleet = fleetAgents[i];
+      if (fleet === undefined) {
+        continue;
+      }
+      const profile = parseJsonSafe(fleet.profileJson);
+      if (typeof profile["executorAddress"] === "string") {
+        scopedExecutorDelegation = true;
+      }
+    }
+
+    return {
+      mandatePublished,
+      mandateSignatureValid,
+      ...(mandateHash !== undefined ? { mandateHash } : {}),
+      ...(mandateTitle !== undefined ? { mandateTitle } : {}),
+      ...(mandatePublishedAt !== undefined ? { mandatePublishedAt } : {}),
+      scopedExecutorDelegation,
+      revokedExecutorCleanly,
+    };
+  }
+
+  private buildScoringInput(
+    agent: AgentRecord,
+    ownership: AgentIdOwnershipResult,
+    nowMs: number
+  ): {
+    input: ScoringEvidenceInput;
+    evidence: EvidenceItem[];
+    lastIndexedBlock: number;
+    lastIndexedAt: string;
+    walletStats: WalletStats | null;
+    linkedAddresses: AgentAddressRecord[];
+    conductEvents: ConductEventRecord[];
+    fleetAgents: FleetAgentRecord[];
+  } {
+    const nowIso = new Date(nowMs).toISOString();
+    const walletStats = this.storage.getWalletStats(agent.address);
+    const linkedRecords = this.storage.listAgentAddresses(agent.agentId);
+    const nonPrimaryLinked = linkedRecords
+      .filter((r) => !r.isPrimary && r.address.toLowerCase() !== agent.address.toLowerCase())
+      .map((r) => r.address);
+
+    const agentIdAgeDays = daysBetweenIso(agent.createdAt, nowIso);
+    const walletAgeDays =
+      walletStats?.firstTxAt !== null && walletStats?.firstTxAt !== undefined
+        ? daysBetweenIso(walletStats.firstTxAt, nowIso)
+        : agentIdAgeDays;
+
+    const authoritySignals = this.getLatestAuthorityAuditSignals(agent.agentId);
+
+    const conductEvents = this.storage.listConductEventsByAgentId(
+      agent.agentId,
+      MAX_STORED_EVENTS_READ
+    );
+    let completedInteractions = 0;
+    let disputesOpened = 0;
+    let disputesResolved = 0;
+    let confirmedSlashes90d = 0;
+    let refunds90d = 0;
+    let failures90d = 0;
+    let latestAdverseMs = -1;
+    let earliestCleanMs = Date.parse(agent.createdAt);
+
+    for (let i = 0; i < conductEvents.length; i += 1) {
+      const ev = conductEvents[i];
+      if (ev === undefined) {
+        continue;
+      }
+      const evMs = Date.parse(ev.occurredAt);
+      const within90d = Number.isFinite(evMs) && nowMs - evMs <= NINETY_DAYS_MS;
+      const meta = parseJsonSafe(ev.metadataJson);
+      const weight =
+        typeof meta["count"] === "number" &&
+        Number.isInteger(meta["count"]) &&
+        meta["count"] >= 1 &&
+        meta["count"] <= 1000
+          ? meta["count"]
+          : 1;
+
+      if (ev.type === "interaction") {
+        completedInteractions += weight;
+        if (Number.isFinite(evMs) && evMs < earliestCleanMs) {
+          earliestCleanMs = evMs;
+        }
+      } else if (ev.type === "dispute_opened") {
+        disputesOpened += weight;
+        if (Number.isFinite(evMs) && evMs > latestAdverseMs) {
+          latestAdverseMs = evMs;
+        }
+      } else if (ev.type === "dispute_resolved") {
+        disputesResolved += weight;
+      } else if (ev.type === "slash") {
+        if (within90d) {
+          confirmedSlashes90d += weight;
+        }
+        if (Number.isFinite(evMs) && evMs > latestAdverseMs) {
+          latestAdverseMs = evMs;
+        }
+      } else if (ev.type === "refund") {
+        if (within90d) {
+          refunds90d += weight;
+        }
+        if (Number.isFinite(evMs) && evMs > latestAdverseMs) {
+          latestAdverseMs = evMs;
+        }
+      } else if (ev.type === "failure") {
+        if (within90d) {
+          failures90d += weight;
+        }
+        if (Number.isFinite(evMs) && evMs > latestAdverseMs) {
+          latestAdverseMs = evMs;
+        }
+      }
+    }
+
+    const activeDisputes = Math.max(0, disputesOpened - disputesResolved);
+    const cleanAnchorMs = latestAdverseMs >= 0 ? latestAdverseMs : earliestCleanMs;
+    const cleanDays =
+      activeDisputes > 0
+        ? 0
+        : Math.max(0, (nowMs - cleanAnchorMs) / DAY_MS);
+
+    const byAddress = this.storage.listPaymentsByAddress(
+      agent.address,
+      MAX_STORED_EVENTS_READ
+    );
+    const byAgent = this.storage.listPaymentsByAgentId(
+      agent.agentId,
+      MAX_STORED_EVENTS_READ
+    );
+    const paymentMap = new Map<string, PaymentRecord>();
+    for (let i = 0; i < byAddress.length; i += 1) {
+      const p = byAddress[i];
+      if (p !== undefined) {
+        paymentMap.set(p.txHash, p);
+      }
+    }
+    for (let i = 0; i < byAgent.length; i += 1) {
+      const p = byAgent[i];
+      if (p !== undefined) {
+        paymentMap.set(p.txHash, p);
+      }
+    }
+
+    const payments = Array.from(paymentMap.values());
+    const paymentSamples: SybilPaymentSample[] = [];
+    for (let i = 0; i < payments.length; i += 1) {
+      const p = payments[i];
+      if (p === undefined) {
+        continue;
+      }
+      const tsSec = Math.max(0, Math.floor(Date.parse(p.timestamp) / 1000));
+      let amountUsd = 0;
+      try {
+        amountUsd = Number(BigInt(p.amount)) / 1_000_000;
+      } catch {
+        amountUsd = 0;
+      }
+      paymentSamples.push({
+        fromAddress: p.fromAddress,
+        toAddress: p.toAddress,
+        amountUsd: Number.isFinite(amountUsd) ? Math.max(0, amountUsd) : 0,
+        timestampSec: tsSec,
+        failed: p.source.endsWith(":failed"),
+      });
+    }
+
+    const perfSnap = this.storage.getLatestPerformanceSnapshot(agent.agentId);
+    let performance = {
+      verified: false,
+      annualizedReturnPct: 0,
+      maxDrawdownPct: 0,
+      profitableMonths: 0,
+    };
+    if (perfSnap !== null && perfSnap.verified) {
+      const windowDays = Math.max(
+        1,
+        daysBetweenIso(perfSnap.windowStart, perfSnap.windowEnd)
+      );
+      const baseCapital = Math.max(100, perfSnap.volumeUsd * 0.1);
+      const rawReturnPct = (perfSnap.pnlUsd / baseCapital) * (365 / windowDays) * 100;
+      const profitableMonths =
+        perfSnap.pnlUsd > 0 ? Math.min(12, Math.max(1, Math.floor(windowDays / 30))) : 0;
+      performance = {
+        verified: true,
+        annualizedReturnPct: Math.max(-100, Math.min(500, rawReturnPct)),
+        maxDrawdownPct: Math.min(100, perfSnap.maxDrawdownBps / 100),
+        profitableMonths,
+      };
+    }
+
+    const sanctionsHit = this.storage.getSanction(agent.address) !== null;
+    const indexerCheckpoint = this.storage.getIndexerCheckpoint("bsc_main");
+    const lastIndexedBlock = Math.max(
+      agent.firstSeenBlock,
+      indexerCheckpoint?.lastBlock ?? 0
+    );
+
+    const candidateTimestamps = [
+      walletStats?.updatedAt,
+      indexerCheckpoint?.lastAt,
+      agent.updatedAt,
+    ].filter((value): value is string => value !== undefined && value !== null);
+    let lastIndexedAt = agent.updatedAt;
+    for (let i = 0; i < candidateTimestamps.length; i += 1) {
+      const candidate = candidateTimestamps[i];
+      if (
+        candidate !== undefined &&
+        Date.parse(candidate) > Date.parse(lastIndexedAt)
+      ) {
+        lastIndexedAt = candidate;
+      }
+    }
+
+    const fleetAgents = this.storage.listFleetAgentsByAgentId(agent.agentId);
+    const evidence: EvidenceItem[] = [
+      {
+        type: "agent_id",
+        ref: `bsc:${BINANCE_AGENT_ID_CONTRACT}:${agent.agentId}`,
+        observedAt: lastIndexedAt,
+      },
+    ];
+    for (let i = 0; i < Math.min(fleetAgents.length, 4); i += 1) {
+      const fleet = fleetAgents[i];
+      if (fleet !== undefined && fleet.registerTxHash !== null) {
+        evidence.push({
+          type: "fleet_registration",
+          ref: `bsc:${fleet.registerTxHash}`,
+          observedAt: fleet.registeredAt,
+        });
+      }
+    }
+    for (let i = 0; i < Math.min(payments.length, 8); i += 1) {
+      const p = payments[i];
+      if (p !== undefined) {
+        evidence.push({
+          type: "payment",
+          ref: `bsc:${p.txHash}`,
+          observedAt: p.timestamp,
+        });
+      }
+    }
+    for (let i = 0; i < Math.min(conductEvents.length, 8); i += 1) {
+      const ev = conductEvents[i];
+      if (ev !== undefined && ev.sourceRef.length > 0) {
+        evidence.push({
+          type: `conduct:${ev.type}`,
+          ref: ev.sourceRef,
+          observedAt: ev.occurredAt,
+        });
+      }
+    }
+
+    const input: ScoringEvidenceInput = {
+      subjectAddress: agent.address,
+      linkedAddresses: nonPrimaryLinked,
+      identity: {
+        agentIdVerified: ownership.verified,
+        agentIdAgeDays,
+        walletAgeDays,
+        linkedAddresses: nonPrimaryLinked.length,
+        multipleAgentIds: ownership.multipleAgentIds,
+      },
+      authority: {
+        approvalDataAvailable: walletStats !== null,
+        unlimitedApprovals: walletStats?.unlimitedApprovals ?? 0,
+        unknownSpenderApprovals: walletStats?.unknownSpenderApprovals ?? 0,
+        mandatePublished: authoritySignals.mandatePublished,
+        mandateSignatureValid: authoritySignals.mandateSignatureValid,
+        scopedExecutorDelegation: authoritySignals.scopedExecutorDelegation,
+        revokedExecutorCleanly: authoritySignals.revokedExecutorCleanly,
+      },
+      conduct: {
+        completedInteractions,
+        activeDisputes,
+        confirmedSlashes90d,
+        refunds90d,
+        failures90d,
+        cleanDays,
+      },
+      payment: {
+        volumeUsd: 0,
+        paymentCount: 0,
+        uniqueCounterparties: 0,
+        lastPaymentAt: null,
+        failureRate: 0,
+      },
+      paymentSamples,
+      performance,
+      sanctionsHit,
+      lastIndexedAt,
+      evaluatedAt: nowIso,
+    };
+
+    return {
+      input,
+      evidence,
+      lastIndexedBlock,
+      lastIndexedAt,
+      walletStats,
+      linkedAddresses: linkedRecords,
+      conductEvents,
+      fleetAgents,
+    };
+  }
+
+  public async evaluateAndIssueReport(
+    identifier: string,
+    options: {
+      agentKey?: Bytes32;
+      forceRefresh?: boolean;
+      nowMs?: number;
+    } = {}
+  ): Promise<ReportV1> {
+    const nowMs = options.nowMs ?? Date.now();
+    const agent = this.resolveAgent(identifier);
+    if (agent === null) {
+      throw new StandingError("NOT_FOUND", "Agent not found", { identifier });
+    }
+
+    const ownership = await this.agentIdVerifier.verifyOwnership(
+      agent.address,
+      agent.agentId
+    );
+    if (!ownership.verified || ownership.agentId !== agent.agentId) {
+      throw new StandingError(
+        "NO_VERIFIED_AGENT_ID",
+        "Verified Binance Agent ID is required to issue a credit report",
+        { agentId: agent.agentId, address: agent.address },
+        400
+      );
+    }
+
+    if (options.forceRefresh !== true) {
+      const existing =
+        options.agentKey !== undefined
+          ? this.storage.getLatestReportByAgentKey(options.agentKey)
+          : this.storage.getLatestReportByAgentId(agent.agentId);
+      if (existing !== null) {
+        const issuedMs = Date.parse(existing.issuedAt);
+        const expiresMs = Date.parse(existing.expiresAt);
+        if (
+          Number.isFinite(issuedMs) &&
+          Number.isFinite(expiresMs) &&
+          nowMs - issuedMs < REPORT_CACHE_MS &&
+          expiresMs > nowMs
+        ) {
+          return existing;
+        }
+      }
+    }
+
+    const { input, evidence, lastIndexedBlock, lastIndexedAt, fleetAgents } =
+      this.buildScoringInput(agent, ownership, nowMs);
+
+    const evaluation = evaluateStandingScore(input);
+    const previousReport = this.storage.getLatestReportByAgentId(agent.agentId);
+    const agentName = extractAgentNameFromAgent(agent, previousReport, fleetAgents);
+    const issuedAt = new Date(nowMs).toISOString();
+    const expiresAt = new Date(nowMs + REPORT_TTL_SECONDS * 1000).toISOString();
+
+    const unsignedReport: UnsignedReportV1 = {
+      version: STANDING_REPORT_VERSION,
+      reportId: generateId("rpt"),
+      subject: {
+        agentId: agent.agentId,
+        address: agent.address,
+        ...(agentName !== undefined ? { agentName } : {}),
+        ...(options.agentKey !== undefined
+          ? { agentKey: options.agentKey, principal: agent.address }
+          : {}),
+      },
+      issuedAt,
+      expiresAt,
+      methodologyVersion: evaluation.methodologyVersion,
+      score: evaluation.score,
+      grade: evaluation.grade,
+      confidence: evaluation.confidence,
+      exposureLimit: evaluation.exposureLimit,
+      subscores: evaluation.subscores,
+      reasonCodes: evaluation.reasonCodes,
+      evidence,
+      dataFreshness: {
+        lastIndexedBlock,
+        lastIndexedAt,
+      },
+      disclaimer: DEFAULT_DISCLAIMER,
+    };
+
+    const signingKey = this.keyRing.getActiveSigningKey(nowMs);
+    const signedReport = signReport(unsignedReport, signingKey);
+    this.storage.insertReport(signedReport, options.agentKey ?? null);
+    return signedReport;
+  }
+
+  public async getAgentScore(
+    identifier: string,
+    nowMs: number = Date.now()
+  ): Promise<FreeScoreSummary> {
+    const report = await this.evaluateAndIssueReport(identifier, { nowMs });
+    return toFreeScoreSummary(report);
+  }
+
+  public async getAgentProfile(
+    identifier: string,
+    nowMs: number = Date.now()
+  ): Promise<AgentProfileResponse> {
+    const agent = this.resolveAgent(identifier);
+    if (agent === null) {
+      throw new StandingError("NOT_FOUND", "Agent not found", { identifier });
+    }
+
+    const report = await this.evaluateAndIssueReport(agent.agentId, { nowMs });
+    const walletStats = this.storage.getWalletStats(agent.address);
+    const linkedAddresses = this.storage.listAgentAddresses(agent.agentId);
+    const fleetAgents = this.storage.listFleetAgentsByAgentId(agent.agentId);
+    const conductEvents = this.storage.listConductEventsByAgentId(agent.agentId, 50);
+    const agentName = extractAgentNameFromAgent(agent, report, fleetAgents);
+
+    const coverage: Coverage = {
+      identity: 100,
+      authority: walletStats !== null ? 100 : 50,
+      conduct:
+        conductEvents.length >= 10 ? 100 : conductEvents.length > 0 ? 50 : 0,
+      payment:
+        this.storage.listPaymentsByAgentId(agent.agentId, 25).length >= 20
+          ? 100
+          : this.storage.listPaymentsByAgentId(agent.agentId, 5).length > 0
+            ? 50
+            : 0,
+    };
+
+    return {
+      agent,
+      ...(agentName !== undefined ? { agentName } : {}),
+      summary: toFreeScoreSummary(report, agentName),
+      subscores: report.subscores,
+      coverage,
+      reasonCodes: report.reasonCodes,
+      dataFreshness: report.dataFreshness,
+      walletStats,
+      linkedAddresses,
+      fleetAgents,
+      conductEvents,
+      evidence: report.evidence,
+      ...(report.onchainAnchor !== undefined
+        ? { onchainAnchor: report.onchainAnchor }
+        : {}),
+      latestReportId: report.reportId,
+      isDemo: isDemoRecord(agent, this.storage),
+    };
+  }
+
+  public getReportPreview(reportId: string): ReportPreview {
+    const report = this.storage.getReportById(reportId);
+    if (report === null) {
+      throw new StandingError("NOT_FOUND", "Report not found", { reportId });
+    }
+    const resource = `${this.config.publicBaseUrl}/v1/reports/${report.reportId}`;
+    const paymentChallenge = buildX402Challenge(
+      resource,
+      this.config.reportPriceUsdtUnits,
+      this.config.treasuryAddress
+    );
+
+    return {
+      reportId: report.reportId,
+      version: report.version,
+      subject: report.subject,
+      issuedAt: report.issuedAt,
+      expiresAt: report.expiresAt,
+      methodologyVersion: report.methodologyVersion,
+      score: report.score,
+      grade: report.grade,
+      confidence: report.confidence,
+      exposureLimit: report.exposureLimit,
+      reasonCodes: report.reasonCodes,
+      dataFreshness: report.dataFreshness,
+      disclaimer: report.disclaimer,
+      ...(report.onchainAnchor !== undefined
+        ? { onchainAnchor: report.onchainAnchor }
+        : {}),
+      paymentRequired: true,
+      paymentChallenge,
+      demoMode: this.isDemoMode(),
+    };
+  }
+
+  public async getPaidAgentReport(params: {
+    identifier: string;
+    paymentHeader: string | null;
+    resourceUrl: string;
+    nowMs?: number;
+  }): Promise<PaidReportOutcome> {
+    const nowMs = params.nowMs ?? Date.now();
+    const report = await this.evaluateAndIssueReport(params.identifier, { nowMs });
+
+    if (params.paymentHeader === null || params.paymentHeader.trim().length === 0) {
+      return {
+        status: "payment_required",
+        reportId: report.reportId,
+        challenge: buildX402Challenge(
+          params.resourceUrl,
+          this.config.reportPriceUsdtUnits,
+          this.config.treasuryAddress
+        ),
+      };
+    }
+
+    const verified = await this.paymentVerifier.verifyAndRecordPayment({
+      proofHeader: params.paymentHeader,
+      reportId: report.reportId,
+      requiredPriceUnits: this.config.reportPriceUsdtUnits,
+      payTo: this.config.treasuryAddress,
+      nowMs,
+    });
+
+    return {
+      status: "paid",
+      report,
+      payment: verified.payment,
+      purchase: verified.purchase,
+      confirmations: verified.confirmations,
+    };
+  }
+
+  public async getPaidReportById(params: {
+    reportId: string;
+    paymentHeader: string | null;
+    resourceUrl: string;
+    nowMs?: number;
+  }): Promise<PaidReportOutcome> {
+    const nowMs = params.nowMs ?? Date.now();
+    const report = this.storage.getReportById(params.reportId);
+    if (report === null) {
+      throw new StandingError("NOT_FOUND", "Report not found", {
+        reportId: params.reportId,
+      });
+    }
+
+    if (params.paymentHeader === null || params.paymentHeader.trim().length === 0) {
+      return {
+        status: "payment_required",
+        reportId: report.reportId,
+        challenge: buildX402Challenge(
+          params.resourceUrl,
+          this.config.reportPriceUsdtUnits,
+          this.config.treasuryAddress
+        ),
+      };
+    }
+
+    const verified = await this.paymentVerifier.verifyAndRecordPayment({
+      proofHeader: params.paymentHeader,
+      reportId: report.reportId,
+      requiredPriceUnits: this.config.reportPriceUsdtUnits,
+      payTo: this.config.treasuryAddress,
+      nowMs,
+    });
+
+    return {
+      status: "paid",
+      report,
+      payment: verified.payment,
+      purchase: verified.purchase,
+      confirmations: verified.confirmations,
+    };
+  }
+
+  public verifyReportPayload(
+    rawReport: unknown,
+    expectedReportId?: string,
+    nowMs: number = Date.now()
+  ): ReportVerifyResult {
+    let targetReport = rawReport;
+    if (targetReport === undefined && expectedReportId !== undefined) {
+      const stored = this.storage.getReportById(expectedReportId);
+      if (stored === null) {
+        throw new StandingError("NOT_FOUND", "Report not found", {
+          reportId: expectedReportId,
+        });
+      }
+      targetReport = stored;
+    }
+
+    if (
+      expectedReportId !== undefined &&
+      typeof targetReport === "object" &&
+      targetReport !== null &&
+      "reportId" in targetReport &&
+      (targetReport as { reportId?: unknown }).reportId !== expectedReportId
+    ) {
+      return {
+        valid: false,
+        reason: "REPORT_ID_MISMATCH",
+        verifiedAt: new Date(nowMs).toISOString(),
+      };
+    }
+
+    return verifyReport(targetReport, this.keyRing, { nowMs, enforceTtl: true });
+  }
+
+  public async createClaimNonce(
+    rawInput: unknown,
+    nowMs: number = Date.now()
+  ): Promise<ClaimNonceResponse> {
+    const parsed = ClaimNonceRequestSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new StandingError("INVALID_INPUT", "Invalid claim nonce request", {
+        issues: parsed.error.issues,
+      });
+    }
+
+    const { address, agentId } = parsed.data;
+    const ownership = await this.agentIdVerifier.verifyOwnership(address, agentId);
+    if (!ownership.verified || ownership.agentId === null) {
+      throw new StandingError(
+        "NO_VERIFIED_AGENT_ID",
+        "Address does not hold a verified Binance Agent ID",
+        { address },
+        400
+      );
+    }
+
+    const nonce = generateNonce();
+    const issuedAtSec = Math.floor(nowMs / 1000);
+    const expiresAtSec = issuedAtSec + CLAIM_NONCE_TTL_SECONDS;
+    const expiresAtIso = new Date(expiresAtSec * 1000).toISOString();
+
+    this.storage.createNonce({
+      address,
+      nonce,
+      expiresAt: expiresAtIso,
+      usedAt: null,
+    });
+
+    const typedData = serializeLinkAgentTypedData(
+      buildLinkAgentTypedData({
+        wallet: address,
+        agentId: ownership.agentId,
+        nonce,
+        issuedAt: issuedAtSec,
+        expiresAt: expiresAtSec,
+      })
+    );
+
+    return {
+      address,
+      agentId: ownership.agentId,
+      nonce,
+      issuedAt: issuedAtSec,
+      expiresAt: expiresAtSec,
+      typedData,
+    };
+  }
+
+  public async verifyClaim(
+    rawInput: unknown,
+    nowMs: number = Date.now()
+  ): Promise<{
+    response: ClaimVerifyResponse;
+    sessionToken: string;
+    claim: ClaimRecord;
+  }> {
+    const parsed = ClaimVerifyRequestSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new StandingError("INVALID_INPUT", "Invalid claim verification payload", {
+        issues: parsed.error.issues,
+      });
+    }
+
+    const input = parsed.data;
+    const nowSec = Math.floor(nowMs / 1000);
+    const nowIso = new Date(nowMs).toISOString();
+
+    if (input.expiresAt <= input.issuedAt || nowSec > input.expiresAt) {
+      throw new StandingError("INVALID_INPUT", "Claim signature timestamps expired or invalid");
+    }
+
+    const nonceRecord = this.storage.getNonce(input.address, input.nonce);
+    if (nonceRecord === null) {
+      throw new StandingError("INVALID_INPUT", "Claim nonce not found");
+    }
+    if (nonceRecord.usedAt !== null) {
+      throw new StandingError("REPLAY_DETECTED", "Claim nonce already consumed");
+    }
+    if (nowMs > Date.parse(nonceRecord.expiresAt)) {
+      throw new StandingError("INVALID_INPUT", "Claim nonce expired");
+    }
+
+    const ownership = await this.agentIdVerifier.verifyOwnership(
+      input.address,
+      input.agentId
+    );
+    if (!ownership.verified || ownership.agentId !== input.agentId) {
+      throw new StandingError(
+        "NO_VERIFIED_AGENT_ID",
+        "Address is not the verified on-chain owner of this Binance Agent ID",
+        { address: input.address, agentId: input.agentId },
+        400
+      );
+    }
+
+    const sigValid = await verifyLinkAgentSignature({
+      wallet: input.address,
+      agentId: input.agentId,
+      nonce: input.nonce,
+      issuedAt: input.issuedAt,
+      expiresAt: input.expiresAt,
+      signature: input.signature,
+    });
+    if (!sigValid) {
+      throw new StandingError(
+        "UNAUTHENTICATED",
+        "Invalid EIP-712 LinkAgent signature"
+      );
+    }
+
+    const typedDataHash = computeLinkAgentTypedDataHash({
+      wallet: input.address,
+      agentId: input.agentId,
+      nonce: input.nonce,
+      issuedAt: input.issuedAt,
+      expiresAt: input.expiresAt,
+    });
+
+    const apiKeyBundle = generateApiKey();
+    const existingAgent = this.storage.getAgentByAgentId(input.agentId);
+
+    const { claim } = this.storage.consumeNonceAndRecordClaim({
+      address: input.address,
+      agentId: input.agentId,
+      nonce: input.nonce,
+      typedDataHash,
+      signature: input.signature,
+      issuedAt: new Date(input.issuedAt * 1000).toISOString(),
+      expiresAt: new Date(input.expiresAt * 1000).toISOString(),
+      nowIso,
+      claimId: generateId("clm"),
+      agentRecordId: existingAgent?.id ?? generateId("agt"),
+      tokenUri: ownership.tokenUri,
+      firstSeenBlock: existingAgent?.firstSeenBlock ?? 0,
+      apiKey: {
+        id: generateId("key"),
+        keyHash: apiKeyBundle.keyHash,
+        keyPrefix: apiKeyBundle.keyPrefix,
+      },
+    });
+
+    const session = signSessionToken(
+      { address: input.address, agentId: input.agentId },
+      this.config.sessionSecret,
+      nowMs
+    );
+
+    this.storage.insertAuditLog({
+      id: generateId("aud"),
+      actor: input.address,
+      action: "claim_verified",
+      targetType: "agent",
+      targetId: input.agentId,
+      metadataJson: JSON.stringify({
+        claimId: claim.id,
+        apiKeyPrefix: apiKeyBundle.keyPrefix,
+      }),
+      createdAt: nowIso,
+    });
+
+    try {
+      await this.evaluateAndIssueReport(input.agentId, { nowMs });
+    } catch {
+    }
+
+    return {
+      response: {
+        claimed: true,
+        agentId: input.agentId,
+        address: input.address,
+        apiKey: apiKeyBundle.rawKey,
+        sessionExpiresAt: session.expiresAt,
+      },
+      sessionToken: session.token,
+      claim,
+    };
+  }
+
+  public registerFleetAgent(
+    principal: AuthenticatedPrincipal,
+    rawInput: unknown,
+    nowMs: number = Date.now()
+  ): {
+    fleetAgent: FleetAgentRecord;
+    onchainCall: {
+      contract: EthereumAddress | null;
+      functionName: "registerAgent";
+      args: {
+        agentId: string;
+        salt: Bytes32;
+        profileHash: Bytes32;
+      };
+    };
+  } {
+    const parsed = RegisterFleetRequestSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new StandingError("INVALID_INPUT", "Invalid fleet agent registration", {
+        issues: parsed.error.issues,
+      });
+    }
+
+    const input = parsed.data;
+    const salt =
+      input.salt ?? (("0x" + randomBytes(32).toString("hex")) as Bytes32);
+    const profilePayload = FleetProfilePayloadSchema.parse({
+      name: input.name,
+      description: input.description,
+      capabilities: input.capabilities,
+      ...(input.endpointUrl !== undefined ? { endpointUrl: input.endpointUrl } : {}),
+      ...(input.executorAddress !== undefined
+        ? { executorAddress: input.executorAddress }
+        : {}),
+      ...(input.mandateHash !== undefined ? { mandateHash: input.mandateHash } : {}),
+      version: input.version,
+    });
+
+    const profileJson = canonicalizeJson(profilePayload);
+    const profileHash = computeProfileHash(profilePayload);
+    const agentKey = computeAgentKey(principal.agentId, principal.address, salt);
+
+    const existing = this.storage.getFleetAgentByKey(agentKey);
+    if (
+      existing !== null &&
+      existing.principal.toLowerCase() !== principal.address.toLowerCase()
+    ) {
+      throw new StandingError(
+        "CONFLICT",
+        "Fleet agentKey already registered to another principal"
+      );
+    }
+
+    const nowIso = new Date(nowMs).toISOString();
+    const fleetAgent: FleetAgentRecord = {
+      agentKey,
+      agentId: principal.agentId,
+      principal: principal.address,
+      salt,
+      name: profilePayload.name,
+      description: profilePayload.description,
+      profileJson,
+      profileHash,
+      registerTxHash: input.registerTxHash ?? existing?.registerTxHash ?? null,
+      registeredAt: existing?.registeredAt ?? nowIso,
+      updatedAt: nowIso,
+      status: "active",
+    };
+
+    this.storage.upsertFleetAgent(fleetAgent);
+    this.storage.insertAuditLog({
+      id: generateId("aud"),
+      actor: principal.address,
+      action: "fleet_agent_registered",
+      targetType: "fleet_agent",
+      targetId: agentKey,
+      metadataJson: JSON.stringify({
+        agentId: principal.agentId,
+        name: fleetAgent.name,
+        profileHash,
+      }),
+      createdAt: nowIso,
+    });
+
+    return {
+      fleetAgent,
+      onchainCall: {
+        contract: this.config.standingRegistryAddress,
+        functionName: "registerAgent",
+        args: {
+          agentId: principal.agentId,
+          salt,
+          profileHash,
+        },
+      },
+    };
+  }
+
+  public listPrincipalFleet(rawAddress: string): {
+    principal: EthereumAddress;
+    agent: AgentRecord | null;
+    fleetAgents: Array<{
+      fleetAgent: FleetAgentRecord;
+      latestReport: ReportV1 | null;
+    }>;
+  } {
+    const parsed = EthereumAddressSchema.safeParse(rawAddress);
+    if (!parsed.success) {
+      throw new StandingError("INVALID_INPUT", "Invalid principal address");
+    }
+    const principal = parsed.data;
+    const agent = this.storage.getAgentByAddress(principal);
+    const fleet = this.storage.listFleetAgentsByPrincipal(principal);
+
+    return {
+      principal,
+      agent,
+      fleetAgents: fleet.map((fleetAgent) => ({
+        fleetAgent,
+        latestReport: this.storage.getLatestReportByAgentKey(fleetAgent.agentKey),
+      })),
+    };
+  }
+
+  public getFleetAgent(rawAgentKey: string): {
+    fleetAgent: FleetAgentRecord;
+    principalAgent: AgentRecord | null;
+    latestReport: ReportV1 | null;
+    checks: ReportCheckRecord[];
+  } {
+    const parsed = Bytes32Schema.safeParse(rawAgentKey);
+    if (!parsed.success) {
+      throw new StandingError("INVALID_INPUT", "Invalid bytes32 agentKey");
+    }
+    const agentKey = parsed.data;
+    const fleetAgent = this.storage.getFleetAgentByKey(agentKey);
+    if (fleetAgent === null) {
+      throw new StandingError("NOT_FOUND", "Fleet agent not found", { agentKey });
+    }
+    return {
+      fleetAgent,
+      principalAgent: this.storage.getAgentByAgentId(fleetAgent.agentId),
+      latestReport:
+        this.storage.getLatestReportByAgentKey(agentKey) ??
+        this.storage.getLatestReportByAgentId(fleetAgent.agentId),
+      checks: this.storage.listReportChecksByAgentKey(agentKey, 50),
+    };
+  }
+
+  public addWatch(
+    watcherAddress: EthereumAddress,
+    rawInput: unknown,
+    nowMs: number = Date.now()
+  ): WatchEntry {
+    const parsed = CreateWatchRequestSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new StandingError("INVALID_INPUT", "Invalid watchlist request", {
+        issues: parsed.error.issues,
+      });
+    }
+    const target = this.storage.getAgentByAgentId(parsed.data.agentId);
+    if (target === null) {
+      throw new StandingError("NOT_FOUND", "Target agent not found", {
+        agentId: parsed.data.agentId,
+      });
+    }
+
+    const entry: WatchEntry = {
+      id: generateId("wch"),
+      agentId: target.agentId,
+      watcherAddress,
+      createdAt: new Date(nowMs).toISOString(),
+      alertThreshold: parsed.data.alertThreshold,
+    };
+    this.storage.upsertWatchEntry(entry);
+    return entry;
+  }
+
+  public removeWatch(
+    watcherAddress: EthereumAddress,
+    rawAgentId: string
+  ): { removed: boolean; agentId: string } {
+    const parsed = AgentIdSchema.safeParse(rawAgentId);
+    if (!parsed.success) {
+      throw new StandingError("INVALID_INPUT", "Invalid agentId");
+    }
+    this.storage.removeWatchEntry(watcherAddress, parsed.data);
+    return { removed: true, agentId: parsed.data };
+  }
+
+  public listWatchlist(watcherAddress: EthereumAddress): WatchlistItemView[] {
+    const entries = this.storage.listWatchlistByWatcher(watcherAddress);
+    return entries.map((entry) => {
+      const latest = this.storage.getLatestReportByAgentId(entry.agentId);
+      const currentScore = latest?.score ?? null;
+      const currentGrade = latest?.grade ?? null;
+      return {
+        entry,
+        ...(latest?.subject.agentName !== undefined
+          ? { agentName: latest.subject.agentName }
+          : {}),
+        currentScore,
+        currentGrade,
+        alertTriggered:
+          currentScore !== null && currentScore < entry.alertThreshold,
+      };
+    });
+  }
+
+  public async getDashboard(
+    principal: AuthenticatedPrincipal,
+    nowMs: number = Date.now()
+  ): Promise<DashboardResponse> {
+    const agent = this.storage.getAgentByAgentId(principal.agentId);
+    if (agent === null) {
+      throw new StandingError("NOT_FOUND", "Claimed agent profile not found", {
+        agentId: principal.agentId,
+      });
+    }
+
+    const report = await this.evaluateAndIssueReport(agent.agentId, { nowMs });
+    const walletStats = this.storage.getWalletStats(agent.address);
+    const fleetAgents = this.storage.listFleetAgentsByAgentId(agent.agentId);
+    const watchlist = this.listWatchlist(principal.address);
+    const claims = this.storage.listClaimsByAgentId(agent.agentId);
+    const authority = this.getLatestAuthorityAuditSignals(agent.agentId);
+    const payments = this.storage.listPaymentsByAgentId(agent.agentId, 25);
+
+    const checklist: ChecklistItem[] = [
+      {
+        id: "agent_id_claimed",
+        title: "Verify Binance Agent ID ownership via EIP-712",
+        completed: agent.claimedAt !== null,
+        impact: "+40 Identity base",
+        detail: "Non-transferable Agent ID establishes sybil-resistant principal identity.",
+      },
+      {
+        id: "mandate_published",
+        title: "Publish EIP-712 signed operational mandate",
+        completed: authority.mandatePublished && authority.mandateSignatureValid,
+        impact: "+10 Authority",
+        detail: "Defines per-job and monthly spending bounds signed by the principal.",
+      },
+      {
+        id: "scoped_approvals",
+        title: "Eliminate unlimited token approvals",
+        completed:
+          walletStats !== null &&
+          walletStats.unlimitedApprovals === 0 &&
+          walletStats.unknownSpenderApprovals === 0,
+        impact: "Avoid up to -70 Authority penalty",
+        detail: "Keep ERC-20 allowances scoped to known protocols only.",
+      },
+      {
+        id: "fleet_registered",
+        title: "Register a scoped fleet executor on StandingRegistry",
+        completed: fleetAgents.length > 0,
+        impact: "+10 Authority",
+        detail: "Register logical agents under your principal Agent ID.",
+      },
+      {
+        id: "payment_history",
+        title: "Build diverse x402 payment track record (20+ payments)",
+        completed: payments.length >= 20,
+        impact: "Up to 100% Payment coverage",
+        detail: "Verified stablecoin settlements across distinct counterparties raise confidence.",
+      },
+    ];
+
+    return {
+      principal: {
+        agentId: principal.agentId,
+        address: principal.address,
+        authMethod: principal.authMethod,
+      },
+      agent,
+      summary: toFreeScoreSummary(report),
+      subscores: report.subscores,
+      walletStats,
+      fleetAgents,
+      watchlist,
+      claimsCount: claims.length,
+      checklist,
+      mandate: {
+        published: authority.mandatePublished && authority.mandateSignatureValid,
+        ...(authority.mandateHash !== undefined
+          ? { mandateHash: authority.mandateHash }
+          : {}),
+        ...(authority.mandateTitle !== undefined
+          ? { title: authority.mandateTitle }
+          : {}),
+        ...(authority.mandatePublishedAt !== undefined
+          ? { publishedAt: authority.mandatePublishedAt }
+          : {}),
+      },
+      mandateTypedDataTemplate: {
+        domain: STANDING_EIP712_DOMAIN,
+        types: STANDING_MANDATE_TYPES,
+        primaryType: "StandingMandate",
+      },
+      isDemo: isDemoRecord(agent, this.storage),
+    };
+  }
+
+  public async publishMandate(
+    principal: AuthenticatedPrincipal,
+    rawInput: unknown,
+    nowMs: number = Date.now()
+  ): Promise<{
+    mandateHash: Bytes32;
+    signatureValid: boolean;
+    summary: FreeScoreSummary;
+  }> {
+    const parsed = PublishMandateRequestSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new StandingError("INVALID_INPUT", "Invalid mandate payload", {
+        issues: parsed.error.issues,
+      });
+    }
+
+    const input = parsed.data;
+    const nowSec = Math.floor(nowMs / 1000);
+    if (input.expiresAt <= nowSec) {
+      throw new StandingError("INVALID_INPUT", "Mandate expiry must be in the future");
+    }
+
+    const allowedActionsHash = keccak256(
+      toBytes(canonicalizeJson(input.allowedActions))
+    ).toLowerCase() as Hex;
+
+    let validSig = false;
+    try {
+      validSig = await verifyTypedData({
+        address: getAddress(principal.address),
+        domain: STANDING_EIP712_DOMAIN,
+        types: STANDING_MANDATE_TYPES,
+        primaryType: "StandingMandate",
+        message: {
+          wallet: getAddress(principal.address),
+          agentId: BigInt(principal.agentId),
+          title: input.title,
+          maxPerJobUsd: BigInt(input.maxPerJobUsd),
+          maxMonthlyUsd: BigInt(input.maxMonthlyUsd),
+          allowedActionsHash,
+          expiresAt: BigInt(input.expiresAt),
+        },
+        signature: input.signature,
+      });
+    } catch {
+      validSig = false;
+    }
+
+    if (!validSig) {
+      throw new StandingError(
+        "UNAUTHENTICATED",
+        "Invalid EIP-712 StandingMandate signature"
+      );
+    }
+
+    const mandateDocument = {
+      wallet: principal.address,
+      agentId: principal.agentId,
+      title: input.title,
+      maxPerJobUsd: input.maxPerJobUsd,
+      maxMonthlyUsd: input.maxMonthlyUsd,
+      allowedActions: input.allowedActions,
+      executorAddress: input.executorAddress ?? ZERO_ADDRESS,
+      expiresAt: input.expiresAt,
+    };
+    const mandateHash = sha256Bytes32(canonicalizeJson(mandateDocument));
+    const nowIso = new Date(nowMs).toISOString();
+
+    this.storage.insertAuditLog({
+      id: generateId("aud"),
+      actor: principal.address,
+      action: "mandate_published",
+      targetType: "agent",
+      targetId: principal.agentId,
+      metadataJson: JSON.stringify({
+        title: input.title,
+        mandateHash,
+        signature: input.signature,
+        signatureValid: true,
+        mandate: mandateDocument,
+      }),
+      createdAt: nowIso,
+    });
+
+    const refreshed = await this.evaluateAndIssueReport(principal.agentId, {
+      forceRefresh: true,
+      nowMs,
+    });
+
+    return {
+      mandateHash,
+      signatureValid: true,
+      summary: toFreeScoreSummary(refreshed),
+    };
+  }
+
+  public async explainScore(params: {
+    agentId?: string;
+    reasonCodes?: ReasonCode[];
+  }): Promise<{
+    methodology: MethodologySpec;
+    agentSummary?: FreeScoreSummary;
+    subscores?: Subscores;
+    reasonExplanations: Array<{ code: ReasonCode; description: string }>;
+  }> {
+    const methodology = this.getMethodology();
+    if (params.agentId !== undefined) {
+      const profile = await this.getAgentProfile(params.agentId);
+      return {
+        methodology,
+        agentSummary: profile.summary,
+        subscores: profile.subscores,
+        reasonExplanations: profile.reasonCodes.map((code) => ({
+          code,
+          description: REASON_CODE_DESCRIPTIONS[code],
+        })),
+      };
+    }
+
+    const codes = params.reasonCodes ?? [];
+    return {
+      methodology,
+      reasonExplanations: codes.map((code) => ({
+        code,
+        description: REASON_CODE_DESCRIPTIONS[code],
+      })),
+    };
+  }
+}
