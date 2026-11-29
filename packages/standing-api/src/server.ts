@@ -1,5 +1,6 @@
 import { pathToFileURL } from "node:url";
-import { SqliteStorageAdapter } from "@standing/core";
+import { SqliteStorageAdapter, StandingError } from "@standing/core";
+import { createDefaultRateLimiters } from "./auth.js";
 import { createKeyRingFromConfig, loadApiConfig, type ApiConfig } from "./config.js";
 import { createStandingHttpServer } from "./http.js";
 import { BscOnchainPaymentVerifier } from "./payment-verifier.js";
@@ -30,6 +31,13 @@ export function createStandingApp(
     storage,
   });
   const demoSeeded = storage.getIndexerCheckpoint("demo_mode_seeded") !== null;
+  if (config.nodeEnv === "production" && demoSeeded) {
+    storage.close();
+    throw new StandingError(
+      "INTERNAL_ERROR",
+      "Demo-seeded database cannot be used in production"
+    );
+  }
   const agentIdVerifier = new DemoAwareAgentIdVerifier({
     storage,
     primary: liveAgentIdVerifier,
@@ -58,7 +66,12 @@ export async function startStandingServer(
   env: Record<string, string | undefined> = process.env
 ): Promise<RunningStandingServer> {
   const { config, storage, service } = createStandingApp(env);
-  const server = createStandingHttpServer(service);
+  const server = createStandingHttpServer(service, {
+    trustProxy: config.trustProxy,
+    rateLimiters: createDefaultRateLimiters({
+      claimDailyLimit: config.claimDailyLimit,
+    }),
+  });
 
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);

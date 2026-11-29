@@ -70,6 +70,7 @@ export function WatchButton({
       <div className="row-gap">
         {!watching && (
           <label
+            htmlFor={`watch-threshold-${agentId}`}
             style={{
               display: "inline-flex",
               alignItems: "center",
@@ -80,6 +81,8 @@ export function WatchButton({
           >
             <span>Alert &lt;</span>
             <input
+              id={`watch-threshold-${agentId}`}
+              name="alertThreshold"
               type="number"
               min={300}
               max={850}

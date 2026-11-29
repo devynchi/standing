@@ -1,3 +1,4 @@
+import { verifyShippingApiPaths } from "./prod-paths.js";
 import {
   BINANCE_AGENT_ID_CONTRACT,
   BSC_CHAIN_ID,
@@ -3067,6 +3068,9 @@ export async function runSimulation(
         finalStats.totalFleetAgents === registry.totalAgents,
       `Final stats mismatch: dbPayers=${finalStats.uniquePayers} expected=${verifiedAgentIdPayers.size}`
     );
+
+    const prodChecks = await verifyShippingApiPaths(seed);
+    invariantsCheckedCount += prodChecks;
 
     return {
       seed,

@@ -20,6 +20,10 @@ Standing is the Agent ID-native credit bureau for the agent economy on BSC. It v
    - Agent ID claims require EIP-712 `LinkAgent` typed data signatures; never accept `personal_sign`.
    - Paid endpoints must verify on-chain ERC-20 `Transfer` receipts (`chainId == 56`, status 1, >= 3 confirmations, unique `txHash`); never trust request headers.
    - Never fabricate IPFS CIDs or production metrics.
+7. **Strict Design Token Adherence.**
+   - All UI styling in `apps/standing-web/` MUST strictly reference the canonical design tokens in `apps/standing-web/src/design/tokens.json`, `apps/standing-web/src/design/tokens.css`, and `apps/standing-web/src/design/tokens.ts`.
+   - Never hardcode hex colors, `rgb()`/`rgba()`/`hsl()`/`oklch()` functions, raw `font-family` stacks, or raw `box-shadow` values outside `apps/standing-web/src/design/tokens.*`.
+   - Any new color, font, radius, spacing, or shadow MUST be added to `tokens.json`, `tokens.css`, and `tokens.ts` first, and verified via `pnpm tokens:check` (which also runs automatically on `pnpm build`).
 
 ## Monorepo Layout
 

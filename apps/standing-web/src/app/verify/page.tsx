@@ -246,7 +246,7 @@ export default function VerifyPage() {
             <textarea
               id="verify-keys-json"
               className="textarea"
-              rows={8}
+              rows={10}
               placeholder='{"version":"standing.keys.v1","updatedAt":"...","keys":[...]}'
               value={keysText}
               onChange={(e) => setKeysText(e.target.value)}

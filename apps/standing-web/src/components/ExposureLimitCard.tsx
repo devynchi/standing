@@ -1,5 +1,6 @@
 import { MIN_EXPOSURE_CONFIDENCE, type ReasonCode } from "@standing/core/browser";
 import { formatUsd } from "@/lib/format";
+import { MathFormula } from "./MathFormula";
 
 interface ExposureLimitCardProps {
   perJobUsd: number;
@@ -68,10 +69,18 @@ export function ExposureLimitCard({
               : "Score tier or stale evidence sets recommended exposure to $0."}
         </div>
       ) : (
-        <p style={{ margin: "12px 0 0", fontSize: "0.82rem", color: "var(--ink-secondary)" }}>
-          Scaled by confidence ({confidence}%) and grade band. Marketplaces and escrows may apply
-          stricter risk policies.
-        </p>
+        <div className="stack-sm" style={{ marginTop: "12px" }}>
+          <MathFormula
+            display
+            className="math-block-compact"
+            ariaLabel="Confidence factor and monthly cap formula"
+            latex={String.raw`f_c = 0.25 + 0.75 \cdot \frac{${confidence}}{100} = ${(0.25 + 0.75 * (confidence / 100)).toFixed(2)}, \qquad \text{Monthly} = 4 \times \text{PerJob}`}
+          />
+          <p style={{ margin: 0, fontSize: "0.82rem", color: "var(--ink-secondary)" }}>
+            Scaled by confidence ({confidence}%) and grade band. Marketplaces and escrows may apply
+            stricter risk policies.
+          </p>
+        </div>
       )}
     </section>
   );

@@ -349,13 +349,35 @@ export function ReportViewClient({
 
       {preview && (
         <div className="grid-profile">
-          <ScoreGauge
-            score={preview.score}
-            grade={preview.grade}
-            confidence={preview.confidence}
-            lastIndexedAt={preview.dataFreshness.lastIndexedAt}
-            lastIndexedBlock={preview.dataFreshness.lastIndexedBlock}
-          />
+          <div className="stack-md">
+            <ScoreGauge
+              score={preview.score}
+              grade={preview.grade}
+              confidence={preview.confidence}
+              lastIndexedAt={preview.dataFreshness.lastIndexedAt}
+              lastIndexedBlock={preview.dataFreshness.lastIndexedBlock}
+            />
+
+            <section className="card-elevated stack-sm">
+              <h2 className="card-title">What Unlocks After On-Chain x402 Payment</h2>
+              <p style={{ margin: 0, fontSize: "0.86rem", color: "var(--ink-secondary)" }}>
+                Unlocking yields the complete <code className="mono">standing.report.v1</code>{" "}
+                document with full 5-dimension subscores, timestamped BSC &amp; payment evidence
+                items, RFC 8785 JCS SHA-256 report hash, Ed25519 cryptographic signature, JSON
+                download, print-to-PDF view, and offline verification.
+              </p>
+              <div style={{ marginTop: "4px" }}>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  style={{ width: "100%" }}
+                  onClick={handleUnlockClick}
+                >
+                  Open x402 Payment Instructions
+                </button>
+              </div>
+            </section>
+          </div>
 
           <div className="stack-md">
             <ExposureLimitCard
@@ -366,25 +388,6 @@ export function ReportViewClient({
             />
 
             <ReasonCodeList reasonCodes={preview.reasonCodes} />
-
-            <section className="card-elevated stack-sm">
-              <h2 className="card-title">What Unlocks After On-Chain x402 Payment</h2>
-              <p style={{ margin: 0, fontSize: "0.88rem", color: "var(--ink-secondary)" }}>
-                Unlocking yields the complete <code className="mono">standing.report.v1</code>{" "}
-                document with full 5-dimension subscores, timestamped BSC &amp; payment evidence
-                items, RFC 8785 JCS SHA-256 report hash, Ed25519 cryptographic signature, JSON
-                download, print-to-PDF view, and offline verification.
-              </p>
-              <div>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={handleUnlockClick}
-                >
-                  Open x402 Payment Instructions
-                </button>
-              </div>
-            </section>
           </div>
         </div>
       )}

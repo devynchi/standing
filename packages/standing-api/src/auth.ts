@@ -170,7 +170,7 @@ export function buildSessionCookieHeader(
     `${SESSION_COOKIE_NAME}=${token}`,
     "Path=/",
     "HttpOnly",
-    "SameSite=Lax",
+    isHttps ? "SameSite=None" : "SameSite=Lax",
     `Max-Age=${maxAgeSeconds}`,
   ];
   if (isHttps) {
@@ -407,14 +407,20 @@ export interface ApiRateLimiters {
   reportByPayer: SlidingWindowRateLimiter;
 }
 
-export function createDefaultRateLimiters(): ApiRateLimiters {
+export function createDefaultRateLimiters(options?: {
+  claimDailyLimit?: number;
+}): ApiRateLimiters {
+  const claimLimit = Math.max(
+    1,
+    Math.min(100, options?.claimDailyLimit ?? CLAIM_RATE_LIMIT_MAX)
+  );
   return {
     ip: new SlidingWindowRateLimiter({
       maxRequests: IP_RATE_LIMIT_MAX,
       windowMs: IP_RATE_LIMIT_WINDOW_MS,
     }),
     claimByAddress: new SlidingWindowRateLimiter({
-      maxRequests: CLAIM_RATE_LIMIT_MAX,
+      maxRequests: claimLimit,
       windowMs: CLAIM_RATE_LIMIT_WINDOW_MS,
     }),
     reportByPayer: new SlidingWindowRateLimiter({

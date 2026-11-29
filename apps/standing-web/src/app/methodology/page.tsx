@@ -1,6 +1,8 @@
 import { getMethodologySpec } from "@standing/core/browser";
 import { getMethodology } from "@/lib/api";
+import { CopyableMcpConfig } from "@/components/CopyableMcpConfig";
 import { GradeBadge } from "@/components/GradeBadge";
+import { MathFormula } from "@/components/MathFormula";
 import { formatUsd } from "@/lib/format";
 
 export const dynamic = "force-dynamic";
@@ -59,7 +61,7 @@ export default async function MethodologyPage() {
                 </tr>
                 <tr>
                   <td><strong>Performance Bonus</strong></td>
-                  <td className="mono">
+                  <td className="mono" style={{ whiteSpace: "nowrap" }}>
                     {spec.performanceBonusRange.min} to +{spec.performanceBonusRange.max} pts
                   </td>
                   <td>Optional verified return/drawdown bonus; neutral when absent</td>
@@ -108,49 +110,85 @@ export default async function MethodologyPage() {
           <span className="pill">Pure deterministic math</span>
         </div>
 
-        <pre className="code-block">{`weighted = 0.25 * identity + 0.25 * authority + 0.30 * conduct + 0.20 * payment
-perfBonus = performance.verified ? clamp((performance - 50) * 0.4, -20, 20) : 0
-score = clamp(round(300 + 5.5 * weighted + perfBonus), 300, 850)
+        <div className="grid-2">
+          <MathFormula
+            display
+            label="Composite Credit Score (300–850)"
+            ariaLabel="Composite credit score formula"
+            latex={String.raw`\begin{aligned}
+W &= 0.25\,I + 0.25\,A + 0.30\,C + 0.20\,P \\[6pt]
+\Delta_{\text{perf}} &= \begin{cases} \operatorname{clamp}\!\big(0.4\,(R - 50),\,-20,\,20\big) & \text{if verified} \\ 0 & \text{otherwise} \end{cases} \\[6pt]
+\text{Score} &= \operatorname{clamp}\!\big(\operatorname{round}(300 + 5.5\,W + \Delta_{\text{perf}}),\,300,\,850\big)
+\end{aligned}`}
+          />
 
-confidenceFactor = 0.25 + 0.75 * (confidence / 100)
-performanceFactor = performance.verified ? 0.75 + 0.25 * (performance / 100) : 1.0
-perJobUsd = floor((baseExposure * confidenceFactor * performanceFactor) / 5) * 5
-if (confidence < 40 || hardStop) perJobUsd = 0
-monthlyUsd = perJobUsd * 4`}</pre>
+          <MathFormula
+            display
+            label="Recommended Exposure Limit (USD)"
+            ariaLabel="Recommended exposure limit formula"
+            latex={String.raw`\begin{aligned}
+f_c &= 0.25 + 0.75\,\frac{\text{conf}}{100}, \qquad f_p = \begin{cases} 0.75 + 0.25\,\frac{R}{100} & \text{if verified} \\ 1.0 & \text{otherwise} \end{cases} \\[6pt]
+\text{PerJob} &= \begin{cases} 0 & \text{if } \text{conf} < 40 \text{ or hard stop} \\ 5 \cdot \left\lfloor \dfrac{\text{Base} \cdot f_c \cdot f_p}{5} \right\rfloor & \text{otherwise} \end{cases} \\[6pt]
+\text{Monthly} &= 4 \cdot \text{PerJob}
+\end{aligned}`}
+          />
+        </div>
 
         <div className="grid-2">
-          <div className="kv-item">
-            <div className="kv-label">Identity (0–100)</div>
-            <div style={{ fontSize: "0.82rem", color: "var(--ink-secondary)" }}>
-              Base 40 if Agent ID verified (0 otherwise). +20 if Agent ID &ge;30d, +10 if &ge;90d,
-              +15 if wallet &ge;30d, +10 if &ge;180d, +5 if linked addresses &ge;1.
+          <div className="kv-item stack-sm">
+            <div className="kv-label">Identity Subscore I (0–100)</div>
+            <MathFormula
+              display
+              className="math-block-compact"
+              ariaLabel="Identity subscore formula"
+              latex={String.raw`I = 40\,\mathbf{1}_{\text{id}} + 20\,\mathbf{1}_{\text{id}\ge 30\text{d}} + 10\,\mathbf{1}_{\text{id}\ge 90\text{d}} + 15\,\mathbf{1}_{w\ge 30\text{d}} + 10\,\mathbf{1}_{w\ge 180\text{d}} + 5\,\mathbf{1}_{\text{linked}\ge 1}`}
+            />
+            <div className="math-caption">
+              Base 40 if Binance Agent ID verified (0 otherwise), plus tenure milestones for Agent
+              ID age, wallet age, and linked addresses.
             </div>
           </div>
 
-          <div className="kv-item">
-            <div className="kv-label">Authority (0–100)</div>
-            <div style={{ fontSize: "0.82rem", color: "var(--ink-secondary)" }}>
-              Base 70. Subtract min(40, unlimitedApprovals * 20) and min(30, unknownSpenders * 10),
-              or -10 if approval data unavailable. +10 signed mandate, +10 scoped executor, +10
-              clean revocation.
+          <div className="kv-item stack-sm">
+            <div className="kv-label">Authority Subscore A (0–100)</div>
+            <MathFormula
+              display
+              className="math-block-compact"
+              ariaLabel="Authority subscore formula"
+              latex={String.raw`A = 70 - \min(40,\,20\,n_{\text{unlim}}) - \min(30,\,10\,n_{\text{unk}}) + 10\,(\mathbf{1}_{\text{mandate}} + \mathbf{1}_{\text{scoped}} + \mathbf{1}_{\text{revoke}})`}
+            />
+            <div className="math-caption">
+              Base 70 (or −10 if approval telemetry is unavailable). Rewards signed EIP-712
+              mandates, scoped executors, and clean revocation hygiene.
             </div>
           </div>
 
-          <div className="kv-item">
-            <div className="kv-label">Conduct (0–100)</div>
-            <div style={{ fontSize: "0.82rem", color: "var(--ink-secondary)" }}>
-              Base 75. +10 for &ge;10 interactions, +5 for &ge;50, +10 for &ge;180 clean days.
-              Subtract min(40, activeDisputes * 40), min(60, slashes90d * 60), min(30, refunds90d
-              * 10), min(20, failures90d * 5).
+          <div className="kv-item stack-sm">
+            <div className="kv-label">Conduct Subscore C (0–100)</div>
+            <MathFormula
+              display
+              className="math-block-compact"
+              ariaLabel="Conduct subscore formula"
+              latex={String.raw`C = 75 + 10\,\mathbf{1}_{n\ge 10} + 5\,\mathbf{1}_{n\ge 50} + 10\,\mathbf{1}_{d\ge 180} - \min(40,\,40\,n_{\text{disp}}) - \min(60,\,60\,n_{\text{slash}}) - \min(30,\,10\,n_{\text{ref}}) - \min(20,\,5\,n_{\text{fail}})`}
+            />
+            <div className="math-caption">
+              Rewards completed interactions and 180+ clean operating days; penalizes active
+              disputes, 90-day slashes, refunds, and execution failures.
             </div>
           </div>
 
-          <div className="kv-item">
-            <div className="kv-label">Payment (0–100)</div>
-            <div style={{ fontSize: "0.82rem", color: "var(--ink-secondary)" }}>
-              min(40, log10(1 + volumeUsd) * 10) + min(30, sqrt(count) * 5) + min(20,
-              uniqueCounterparties * 2) + (lastPayment &le;30d ? 10 : 0) - min(40, failureRate *
-              100). Capped at 40 if SYBIL_SUSPECTED.
+          <div className="kv-item stack-sm">
+            <div className="kv-label">Payment Subscore P (0–100)</div>
+            <MathFormula
+              display
+              className="math-block-compact"
+              ariaLabel="Payment subscore formula"
+              latex={String.raw`P = \min\!\big(40,\,10\log_{10}(1 + V_{\text{USD}})\big) + \min\!\big(30,\,5\sqrt{N}\big) + \min(20,\,2\,U) + 10\,\mathbf{1}_{t\le 30\text{d}} - \min(40,\,100\,r_{\text{fail}})`}
+            />
+            <div className="math-caption">
+              Log-scaled x402 USD volume, root-scaled count, unique counterparties, and 30-day
+              recency. Hard-capped at <MathFormula latex={String.raw`P \le 40`} /> when{" "}
+              <code className="mono">SYBIL_SUSPECTED</code> triggers.
             </div>
           </div>
         </div>
@@ -171,7 +209,7 @@ monthlyUsd = perJobUsd * 4`}</pre>
             ))}
           </ul>
 
-          <div className="kv-grid">
+          <div className="kv-grid-3">
             <div className="kv-item">
               <div className="kv-label">Stale Penalty</div>
               <div className="kv-value">
@@ -208,13 +246,19 @@ monthlyUsd = perJobUsd * 4`}</pre>
             ))}
           </ul>
 
-          <div className="kv-item">
+          <div className="kv-item stack-sm">
             <div className="kv-label">Worked Reference Example (atlas.ai)</div>
-            <div style={{ fontSize: "0.82rem", color: "var(--ink-secondary)" }}>
-              Identity 100 (120d Agent ID, 400d wallet, 2 linked) + Authority 100 (0 unlimited,
-              verified mandate, scoped executor) + Conduct 100 (60 interactions, 200 clean days) +
-              Payment 95 (120 payments, $4,000, 25 counterparties, 1% failure) &rarr; weighted 99
-              &rarr; <strong className="mono">Score 845 · AAA · $1,000/job · $4,000/mo</strong>.
+            <MathFormula
+              display
+              className="math-block-compact"
+              ariaLabel="Worked reference example calculation for atlas.ai"
+              latex={String.raw`W = 0.25(100) + 0.25(100) + 0.30(100) + 0.20(95) = 99 \;\Longrightarrow\; 300 + 5.5(99) = 845`}
+            />
+            <div className="math-caption">
+              Identity 100 (120d Agent ID, 400d wallet, 2 linked) + Authority 100 (verified
+              mandate, scoped executor) + Conduct 100 (60 interactions, 200 clean days) + Payment
+              95 ($4,000 across 25 counterparties) &rarr;{" "}
+              <strong className="mono">845 · AAA · $1,000/job · $4,000/mo</strong>.
             </div>
           </div>
         </section>
@@ -247,6 +291,8 @@ monthlyUsd = perJobUsd * 4`}</pre>
           </table>
         </div>
       </section>
+
+      <CopyableMcpConfig />
     </div>
   );
 }

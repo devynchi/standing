@@ -77,6 +77,7 @@ export const AgentStatusSchema = z.enum([
 ]);
 
 export const FleetAgentStatusSchema = z.enum([
+  "pending",
   "active",
   "paused",
   "flagged",
@@ -415,6 +416,7 @@ export const ClaimVerifyRequestSchema = z.object({
   issuedAt: z.coerce.number().int().positive(),
   expiresAt: z.coerce.number().int().positive(),
   signature: HexSignatureSchema,
+  handoffId: z.string().regex(/^[0-9a-f]{64}$/).optional(),
 });
 
 export const ClaimVerifyResponseSchema = z.object({
@@ -468,6 +470,7 @@ export const X402AcceptOptionSchema = z.object({
   extra: z.object({
     name: z.string().min(1).max(64),
     version: z.string().min(1).max(32),
+    reportId: z.string().min(1).max(128).optional(),
   }),
 });
 

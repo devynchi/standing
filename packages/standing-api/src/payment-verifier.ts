@@ -35,7 +35,8 @@ const DAY_MS = 86_400_000;
 export function buildX402Challenge(
   resource: string,
   priceUnits: string,
-  payTo: EthereumAddress
+  payTo: EthereumAddress,
+  reportId?: string
 ): X402Challenge {
   assertPrecondition(resource.length > 0 && resource.length <= 512, "Invalid x402 resource");
   assertPrecondition(/^\d+$/.test(priceUnits) && BigInt(priceUnits) > 0n, "Invalid x402 priceUnits");
@@ -56,6 +57,7 @@ export function buildX402Challenge(
         extra: {
           name: "USDT",
           version: "1",
+          ...(reportId !== undefined ? { reportId } : {}),
         },
       },
     ],

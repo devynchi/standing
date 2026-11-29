@@ -4,6 +4,7 @@ import {
   type Grade,
   type ReasonCode,
 } from "@standing/core/browser";
+import { COLOR_TOKENS } from "@/design/tokens";
 
 export type GradeTier = "green" | "amber" | "red";
 
@@ -19,9 +20,9 @@ export function gradeTier(grade: Grade | string): GradeTier {
 
 export function gradeColorHex(grade: Grade | string): string {
   const tier = gradeTier(grade);
-  if (tier === "green") return "#10b981";
-  if (tier === "amber") return "#f59e0b";
-  return "#ef4444";
+  if (tier === "green") return COLOR_TOKENS.gradeGreen;
+  if (tier === "amber") return COLOR_TOKENS.gradeAmber;
+  return COLOR_TOKENS.gradeRed;
 }
 
 export function formatUsd(amount: number): string {
@@ -157,6 +158,20 @@ export function classifyReasonCode(code: ReasonCode | string): ReasonSeverity {
   return "info";
 }
 
+export function pluralize(count: number, singular: string, plural = `${singular}s`): string {
+  return `${count.toLocaleString("en-US")} ${count === 1 ? singular : plural}`;
+}
+
+export function sortReasonCodesBySeverity<T extends string>(codes: readonly T[]): T[] {
+  const rank: Record<ReasonSeverity, number> = {
+    hardstop: 0,
+    warning: 1,
+    positive: 2,
+    info: 3,
+  };
+  return [...codes].sort((a, b) => rank[classifyReasonCode(a)] - rank[classifyReasonCode(b)]);
+}
+
 export function encodeBase64Json(payload: unknown): string {
   const text = JSON.stringify(payload);
   if (typeof window !== "undefined" && typeof window.btoa === "function") {
@@ -171,4 +186,25 @@ export function encodeBase64Json(payload: unknown): string {
     return window.btoa(binary);
   }
   return Buffer.from(text, "utf8").toString("base64");
+}
+
+export function extractExecutorAddress(
+  profileJson: string | null | undefined
+): string | null {
+  if (!profileJson || profileJson.trim().length === 0) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(profileJson) as unknown;
+    if (typeof parsed !== "object" || parsed === null) {
+      return null;
+    }
+    const addr = (parsed as Record<string, unknown>).executorAddress;
+    if (typeof addr === "string" && /^0x[0-9a-fA-F]{40}$/.test(addr)) {
+      return addr.toLowerCase();
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }

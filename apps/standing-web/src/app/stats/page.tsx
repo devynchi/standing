@@ -5,6 +5,7 @@ import {
   bscScanTxUrl,
   formatUsd,
   formatUtcTimestamp,
+  pluralize,
   truncateHex,
 } from "@/lib/format";
 
@@ -66,7 +67,7 @@ export default async function StatsPage() {
               <div className="metric-value">
                 {stats.uniqueRegistrants.toLocaleString("en-US")}
               </div>
-              <div className="metric-sub">{stats.totalFleetAgents} total fleet agents</div>
+              <div className="metric-sub">{pluralize(stats.totalFleetAgents, "total fleet agent")}</div>
             </div>
 
             <div className="metric-card">
@@ -74,7 +75,7 @@ export default async function StatsPage() {
               <div className="metric-value">
                 {stats.uniquePayers.toLocaleString("en-US")}
               </div>
-              <div className="metric-sub">{stats.uniqueCheckers} on-chain checkers</div>
+              <div className="metric-sub">{pluralize(stats.uniqueCheckers, "on-chain checker")}</div>
             </div>
           </div>
 
@@ -139,18 +140,22 @@ export default async function StatsPage() {
                       <tr key={`${entry.address}-${entry.interactionType}-${idx}`}>
                         <td className="mono">
                           {entry.agentId !== null ? (
-                            <Link href={`/agents/${encodeURIComponent(entry.agentId)}`}>
+                            <Link
+                              href={`/agents/${encodeURIComponent(entry.agentId)}`}
+                              className="inline-link"
+                            >
                               #{entry.agentId}
                             </Link>
                           ) : (
                             <span style={{ color: "var(--ink-muted)" }}>Unindexed</span>
                           )}
                         </td>
-                        <td className="mono" style={{ fontSize: "0.8rem" }}>
+                        <td className="mono" style={{ fontSize: "0.8rem", whiteSpace: "nowrap" }}>
                           <a
                             href={bscScanAddressUrl(entry.address)}
                             target="_blank"
                             rel="noreferrer"
+                            className="nowrap-link"
                           >
                             {truncateHex(entry.address, 10, 8)} ↗
                           </a>
@@ -160,12 +165,13 @@ export default async function StatsPage() {
                             {entry.interactionType.replaceAll("_", " ")}
                           </span>
                         </td>
-                        <td className="mono" style={{ fontSize: "0.8rem" }}>
+                        <td className="mono" style={{ fontSize: "0.8rem", whiteSpace: "nowrap" }}>
                           {entry.txHash ? (
                             <a
                               href={bscScanTxUrl(entry.txHash)}
                               target="_blank"
                               rel="noreferrer"
+                              className="nowrap-link"
                             >
                               {truncateHex(entry.txHash, 12, 10)} ↗
                             </a>

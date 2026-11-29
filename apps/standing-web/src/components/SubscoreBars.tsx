@@ -1,4 +1,5 @@
 import { SCORE_WEIGHTS, type Subscores } from "@standing/core/browser";
+import { MathFormula } from "./MathFormula";
 
 interface SubscoreBarsProps {
   subscores: Subscores;
@@ -99,6 +100,21 @@ export function SubscoreBars({ subscores, performanceVerified }: SubscoreBarsPro
             <span className="mono" style={{ fontWeight: 700, fontSize: "0.9rem" }}>
               {subscores.performance} / 100
             </span>
+          </div>
+
+          <div style={{ marginTop: "12px" }}>
+            <MathFormula
+              display
+              className="math-block-compact"
+              label="Weighted Composite"
+              ariaLabel="Live weighted subscore composite formula"
+              latex={String.raw`W = 0.25(${subscores.identity}) + 0.25(${subscores.authority}) + 0.30(${subscores.conduct}) + 0.20(${subscores.payment}) = ${(
+                SCORE_WEIGHTS.identity * subscores.identity +
+                SCORE_WEIGHTS.authority * subscores.authority +
+                SCORE_WEIGHTS.conduct * subscores.conduct +
+                SCORE_WEIGHTS.payment * subscores.payment
+              ).toFixed(1)}`}
+            />
           </div>
         </div>
       </div>

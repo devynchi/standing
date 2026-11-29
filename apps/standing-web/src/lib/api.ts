@@ -182,6 +182,7 @@ function buildHeaders(options?: {
   apiKey?: string | null;
   paymentProof?: PaymentProof | string | null;
   hasBody?: boolean;
+  extraHeaders?: Record<string, string>;
 }): Record<string, string> {
   const headers: Record<string, string> = {
     Accept: "application/json",
@@ -198,6 +199,11 @@ function buildHeaders(options?: {
         ? options.paymentProof
         : encodeBase64Json(options.paymentProof);
   }
+  if (options?.extraHeaders) {
+    for (const [k, v] of Object.entries(options.extraHeaders)) {
+      headers[k] = v;
+    }
+  }
   return headers;
 }
 
@@ -208,6 +214,7 @@ async function requestJson<T>(
     body?: unknown;
     apiKey?: string | null;
     paymentProof?: PaymentProof | string | null;
+    extraHeaders?: Record<string, string>;
   } = {}
 ): Promise<ApiResult<T>> {
   const url = `${getApiBaseUrl()}${path}`;
@@ -221,6 +228,7 @@ async function requestJson<T>(
         apiKey: init.apiKey,
         paymentProof: init.paymentProof,
         hasBody: init.body !== undefined,
+        extraHeaders: init.extraHeaders,
       }),
       body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
       credentials: "include",
@@ -615,6 +623,45 @@ export async function verifyReportOnline(
   });
 }
 
+export interface ClaimHandoffCreateResponse {
+  handoffId: string;
+  pollSecret: string;
+  expiresAt: string;
+}
+
+export type ClaimHandoffPollResponse =
+  | {
+      status: "pending";
+      expiresAt: string;
+    }
+  | {
+      status: "completed";
+      agentId: string;
+      address: `0x${string}`;
+      sessionExpiresAt: string;
+    };
+
+export async function createClaimHandoff(): Promise<
+  ApiResult<ClaimHandoffCreateResponse>
+> {
+  return requestJson<ClaimHandoffCreateResponse>("/v1/claim/handoff", {
+    method: "POST",
+  });
+}
+
+export async function pollClaimHandoff(
+  handoffId: string,
+  pollSecret: string
+): Promise<ApiResult<ClaimHandoffPollResponse>> {
+  const encoded = encodeURIComponent(handoffId);
+  return requestJson<ClaimHandoffPollResponse>(`/v1/claim/handoff/${encoded}`, {
+    method: "GET",
+    extraHeaders: {
+      "X-Standing-Handoff-Secret": pollSecret,
+    },
+  });
+}
+
 export async function requestClaimNonce(
   address: string,
   agentId?: string
@@ -634,11 +681,26 @@ export async function submitClaimVerify(
   });
 }
 
+export interface FleetRegisterOnchainCall {
+  contract: `0x${string}` | null;
+  functionName: "registerAgent";
+  args: {
+    agentId: string;
+    salt: `0x${string}`;
+    profileHash: `0x${string}`;
+  };
+}
+
+export interface FleetRegisterResponse {
+  fleetAgent: FleetAgentRecord;
+  onchainCall?: FleetRegisterOnchainCall;
+}
+
 export async function registerFleetAgent(
   payload: FleetRegisterPayload,
   apiKey?: string | null
-): Promise<ApiResult<{ fleetAgent: FleetAgentRecord }>> {
-  return requestJson<{ fleetAgent: FleetAgentRecord }>("/v1/fleet/register", {
+): Promise<ApiResult<FleetRegisterResponse>> {
+  return requestJson<FleetRegisterResponse>("/v1/fleet/register", {
     method: "POST",
     body: payload,
     apiKey,

@@ -148,5 +148,9 @@ export interface StorageAdapter {
   insertAuditLog(log: AuditLogRecord): void;
   listAuditLogs(limit?: number): AuditLogRecord[];
 
-  getStatsProof(nowIso?: string, proofLimit?: number): StatsProof;
+  getStatsProof(
+    nowIso?: string,
+    proofLimit?: number,
+    options?: { excludeDemo?: boolean }
+  ): StatsProof;
 }

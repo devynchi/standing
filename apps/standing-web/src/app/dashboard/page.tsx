@@ -2,14 +2,16 @@
 
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import Link from "next/link";
-import { getAddress, keccak256, toBytes } from "viem";
+import { encodeFunctionData, getAddress, keccak256, toBytes } from "viem";
 import {
   BSC_CHAIN_ID,
   STANDING_EIP712_DOMAIN,
+  STANDING_REGISTRY_ABI,
   canonicalizeJson,
   computeProfileHash,
 } from "@standing/core/browser";
 import {
+  getApiBaseUrl,
   getDashboard,
   publishMandate,
   registerFleetAgent,
@@ -20,16 +22,44 @@ import { ScoreGauge } from "@/components/ScoreGauge";
 import { GradeBadge } from "@/components/GradeBadge";
 import { ExposureLimitCard } from "@/components/ExposureLimitCard";
 import { ClaimChecklist } from "@/components/ClaimChecklist";
-import { bscScanTxUrl, truncateHex } from "@/lib/format";
+import {
+  bscScanAddressUrl,
+  bscScanTxUrl,
+  extractExecutorAddress,
+  formatUtcTimestamp,
+  truncateHex,
+} from "@/lib/format";
+import {
+  connectInjectedWallet,
+  disconnectWallet,
+  getWalletSnapshot,
+  requestAccounts,
+  signTypedDataV4,
+  subscribeWalletState,
+  walletKindLabel,
+  type WalletSnapshot,
+} from "@/lib/wallet";
 
-interface EthereumProvider {
-  request(args: { method: string; params?: unknown[] }): Promise<unknown>;
+const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
+
+interface PreparedMandate {
+  title: string;
+  maxPerJobUsd: number;
+  maxMonthlyUsd: number;
+  allowedActions: string[];
+  allowedActionsHash: `0x${string}`;
+  executorAddress?: `0x${string}`;
+  expiresAt: number;
+  typedDataJson: string;
+  prompt: string;
 }
 
-function getInjectedProvider(): EthereumProvider | null {
-  if (typeof window === "undefined") return null;
-  const candidate = (window as unknown as { ethereum?: EthereumProvider }).ethereum;
-  return candidate && typeof candidate.request === "function" ? candidate : null;
+interface RegisteredFleetReceipt {
+  name: string;
+  agentKey: `0x${string}`;
+  profileHash: `0x${string}`;
+  payloadJson: string;
+  prompt: string;
 }
 
 function randomBytes32Hex(): `0x${string}` {
@@ -44,17 +74,88 @@ function randomBytes32Hex(): `0x${string}` {
   return hex as `0x${string}`;
 }
 
+function buildAgentMandatePrompt(params: {
+  apiBaseUrl: string;
+  title: string;
+  maxPerJobUsd: number;
+  maxMonthlyUsd: number;
+  allowedActions: string[];
+  executorAddress?: `0x${string}`;
+  expiresAt: number;
+  typedDataJson: string;
+}): string {
+  const postBody: Record<string, unknown> = {
+    title: params.title,
+    maxPerJobUsd: params.maxPerJobUsd,
+    maxMonthlyUsd: params.maxMonthlyUsd,
+    allowedActions: params.allowedActions,
+    ...(params.executorAddress !== undefined
+      ? { executorAddress: params.executorAddress }
+      : {}),
+    expiresAt: params.expiresAt,
+    signature: "<EIP712_SIGNATURE_HEX>",
+  };
+  return [
+    "Sign and publish my Standing EIP-712 Operational Mandate using my Binance Agentic Wallet (baw CLI / binance-agentic-wallet skill).",
+    "",
+    "Prerequisites: Developer Mode must be enabled in Binance App -> Agentic Wallet -> Settings -> Developer Mode so EIP-712 typed-data signing is permitted.",
+    "",
+    "1. Sign this exact EIP-712 StandingMandate typed data (do NOT modify expiresAt or any field) using `baw sign-message preview` then `baw sign-message execute`:",
+    params.typedDataJson,
+    "",
+    `2. Submit the resulting 0x... signature to POST ${params.apiBaseUrl}/v1/mandate with header "Authorization: Bearer <MY_STK_API_KEY>" and exact JSON body:`,
+    JSON.stringify(postBody, null, 2),
+  ].join("\n");
+}
+
+function buildAgentRegisterPrompt(params: {
+  apiBaseUrl: string;
+  registryAddress: string;
+  agentId: string;
+  salt: string;
+  profileHash: string;
+  calldata: string;
+  fleetName: string;
+}): string {
+  const target = params.registryAddress || "<STANDING_REGISTRY_ADDRESS>";
+  return [
+    `Broadcast StandingRegistry.registerAgent for fleet agent "${params.fleetName}" on BSC (Chain ID ${BSC_CHAIN_ID}) using my Binance Agentic Wallet (baw CLI).`,
+    "",
+    "Prerequisites: Developer Mode enabled in Binance App -> Agentic Wallet -> Settings -> Developer Mode, and BNB available for gas (do not use a relayer).",
+    "",
+    "1. Run `baw contract-call preview` with:",
+    `   chainId: ${BSC_CHAIN_ID}`,
+    `   to: ${target}`,
+    `   data: ${params.calldata}`,
+    "2. Confirm parameters:",
+    `   agentId: ${params.agentId}`,
+    `   salt: ${params.salt}`,
+    `   profileHash: ${params.profileHash}`,
+    "3. Run `baw contract-call execute` to broadcast directly from my Agentic Wallet.",
+    `4. Optional: update the off-chain record with registerTxHash via POST ${params.apiBaseUrl}/v1/fleet/register.`,
+  ].join("\n");
+}
+
 export default function DashboardPage() {
+  const apiBaseUrl = getApiBaseUrl();
+
+  const [wallet, setWallet] = useState<WalletSnapshot>(() => getWalletSnapshot());
   const [apiKey, setApiKey] = useState("");
   const [dashboard, setDashboard] = useState<DashboardResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
+  const [unauthenticated, setUnauthenticated] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const [fleetName, setFleetName] = useState("");
   const [fleetDesc, setFleetDesc] = useState("");
   const [fleetCaps, setFleetCaps] = useState("settlement, scoring");
+  const [fleetExecutor, setFleetExecutor] = useState("");
   const [fleetMessage, setFleetMessage] = useState<string | null>(null);
+  const [fleetError, setFleetError] = useState<string | null>(null);
   const [fleetSubmitting, setFleetSubmitting] = useState(false);
+  const [lastRegisteredFleet, setLastRegisteredFleet] =
+    useState<RegisteredFleetReceipt | null>(null);
 
   const [mandateTitle, setMandateTitle] = useState("Scoped BSC Operational Mandate v1");
   const [mandateMaxPerJob, setMandateMaxPerJob] = useState("250");
@@ -62,24 +163,34 @@ export default function DashboardPage() {
   const [mandateActions, setMandateActions] = useState("x402_payment, bsc_usdt_settlement");
   const [mandateExecutor, setMandateExecutor] = useState("");
   const [mandateExpiryDays, setMandateExpiryDays] = useState("90");
+  const [preparedMandate, setPreparedMandate] = useState<PreparedMandate | null>(null);
   const [mandateSignature, setMandateSignature] = useState("");
   const [mandateMessage, setMandateMessage] = useState<string | null>(null);
   const [mandateError, setMandateError] = useState<string | null>(null);
+  const [mandateWalletMismatch, setMandateWalletMismatch] = useState(false);
   const [mandateSubmitting, setMandateSubmitting] = useState(false);
+
+  useEffect(() => {
+    setWallet(getWalletSnapshot());
+    return subscribeWalletState((next) => {
+      setWallet(next);
+    });
+  }, []);
 
   const loadDashboard = useCallback(async (keyOverride?: string) => {
     setLoading(true);
     setError(null);
+    setUnauthenticated(false);
     const activeKey = keyOverride !== undefined ? keyOverride : apiKey;
     const res = await getDashboard(activeKey || null);
     setLoading(false);
     if (!res.ok || !res.data) {
       setDashboard(null);
-      setError(
-        res.status === 401
-          ? "Not authenticated. Claim your Agent ID on /claim or paste your stk_... bearer API key below."
-          : res.error?.message ?? "Unable to load owner dashboard."
-      );
+      if (res.status === 401) {
+        setUnauthenticated(true);
+      } else {
+        setError(res.error?.message ?? "Unable to load owner dashboard.");
+      }
       return;
     }
     setDashboard(res.data);
@@ -98,6 +209,138 @@ export default function DashboardPage() {
     void loadDashboard(saved);
   }, [loadDashboard]);
 
+  async function copyToClipboard(id: string, value: string) {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedId(id);
+      setTimeout(() => {
+        setCopiedId((current) => (current === id ? null : current));
+      }, 2000);
+    } catch {
+      setCopiedId(null);
+    }
+  }
+
+  function clearPreparedMandate() {
+    setPreparedMandate(null);
+    setMandateWalletMismatch(false);
+  }
+
+  function buildPinnedMandate(): PreparedMandate | null {
+    if (!dashboard) return null;
+    const allowedActions = mandateActions
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    if (allowedActions.length === 0) {
+      setMandateError("Specify at least one allowed action.");
+      return null;
+    }
+
+    const maxPerJobUsd = Math.max(0, Math.round(Number(mandateMaxPerJob) || 0));
+    const maxMonthlyUsd = Math.max(0, Math.round(Number(mandateMaxMonthly) || 0));
+    if (maxMonthlyUsd < maxPerJobUsd) {
+      setMandateError("Max Monthly USD must be greater than or equal to Max Per-Job USD.");
+      return null;
+    }
+
+    const cleanExecutor = mandateExecutor.trim();
+    if (cleanExecutor.length > 0 && !ADDRESS_RE.test(cleanExecutor)) {
+      setMandateError("Executor address must be a valid 42-character BSC address (0x...).");
+      return null;
+    }
+    const executorAddress =
+      cleanExecutor.length > 0 ? (cleanExecutor.toLowerCase() as `0x${string}`) : undefined;
+
+    const title = mandateTitle.trim() || "Scoped Operational Mandate";
+    const days = Math.max(1, Math.min(365, Math.round(Number(mandateExpiryDays) || 90)));
+    const expiresAt = Math.floor(Date.now() / 1000) + days * 86400;
+    const allowedActionsHash = keccak256(
+      toBytes(canonicalizeJson(allowedActions))
+    ).toLowerCase() as `0x${string}`;
+
+    const typedData = {
+      types: {
+        EIP712Domain: [
+          { name: "name", type: "string" },
+          { name: "version", type: "string" },
+          { name: "chainId", type: "uint256" },
+          { name: "verifyingContract", type: "address" },
+        ],
+        StandingMandate: [
+          { name: "wallet", type: "address" },
+          { name: "agentId", type: "uint256" },
+          { name: "title", type: "string" },
+          { name: "maxPerJobUsd", type: "uint256" },
+          { name: "maxMonthlyUsd", type: "uint256" },
+          { name: "allowedActionsHash", type: "bytes32" },
+          { name: "expiresAt", type: "uint256" },
+        ],
+      },
+      primaryType: "StandingMandate",
+      domain: STANDING_EIP712_DOMAIN,
+      message: {
+        wallet: getAddress(dashboard.address),
+        agentId: dashboard.agentId,
+        title,
+        maxPerJobUsd: String(maxPerJobUsd),
+        maxMonthlyUsd: String(maxMonthlyUsd),
+        allowedActionsHash,
+        expiresAt: String(expiresAt),
+      },
+    };
+
+    const typedDataJson = JSON.stringify(typedData, null, 2);
+    const prompt = buildAgentMandatePrompt({
+      apiBaseUrl,
+      title,
+      maxPerJobUsd,
+      maxMonthlyUsd,
+      allowedActions,
+      executorAddress,
+      expiresAt,
+      typedDataJson,
+    });
+
+    return {
+      title,
+      maxPerJobUsd,
+      maxMonthlyUsd,
+      allowedActions,
+      allowedActionsHash,
+      executorAddress,
+      expiresAt,
+      typedDataJson,
+      prompt,
+    };
+  }
+
+  function handlePrepareMandate() {
+    setMandateError(null);
+    setMandateMessage(null);
+    setMandateWalletMismatch(false);
+    const pinned = buildPinnedMandate();
+    if (pinned) {
+      setPreparedMandate(pinned);
+    }
+  }
+
+  async function handleConnectInjected() {
+    setMandateError(null);
+    setMandateWalletMismatch(false);
+    try {
+      await connectInjectedWallet();
+    } catch (err) {
+      setMandateError(err instanceof Error ? err.message : "Wallet connection failed.");
+    }
+  }
+
+  async function handleDisconnectWallet() {
+    setMandateError(null);
+    setMandateWalletMismatch(false);
+    await disconnectWallet();
+  }
+
   async function handleSaveKeyAndReload(e: FormEvent) {
     e.preventDefault();
     try {
@@ -115,6 +358,22 @@ export default function DashboardPage() {
     e.preventDefault();
     if (!dashboard) return;
     setFleetMessage(null);
+    setFleetError(null);
+    setLastRegisteredFleet(null);
+
+    const cleanName = fleetName.trim();
+    if (!cleanName) {
+      setFleetError("Fleet agent name is required.");
+      return;
+    }
+    const cleanExecutor = fleetExecutor.trim();
+    if (cleanExecutor.length > 0 && !ADDRESS_RE.test(cleanExecutor)) {
+      setFleetError("Executor address must be a valid 42-character BSC address (0x...).");
+      return;
+    }
+    const normalizedExecutor =
+      cleanExecutor.length > 0 ? (cleanExecutor.toLowerCase() as `0x${string}`) : undefined;
+
     setFleetSubmitting(true);
     const salt = randomBytes32Hex();
     const capabilities = fleetCaps
@@ -122,17 +381,19 @@ export default function DashboardPage() {
       .map((s) => s.trim())
       .filter((s) => s.length > 0);
     const profileHash = computeProfileHash({
-      name: fleetName.trim(),
+      name: cleanName,
       description: fleetDesc.trim(),
       capabilities,
+      ...(normalizedExecutor !== undefined ? { executorAddress: normalizedExecutor } : {}),
       version: "1",
     });
 
     const res = await registerFleetAgent(
       {
-        name: fleetName.trim(),
+        name: cleanName,
         description: fleetDesc.trim(),
         capabilities,
+        ...(normalizedExecutor !== undefined ? { executorAddress: normalizedExecutor } : {}),
         salt,
         profileHash,
       },
@@ -140,118 +401,85 @@ export default function DashboardPage() {
     );
     setFleetSubmitting(false);
 
-    if (!res.ok) {
-      setFleetMessage(res.error?.message ?? "Failed to register fleet agent.");
+    if (!res.ok || !res.data) {
+      setFleetError(res.error?.message ?? "Failed to register fleet agent.");
       return;
     }
+
+    const registered = res.data.fleetAgent;
+    const onchainArgs = res.data.onchainCall?.args ?? {
+      agentId: registered.agentId,
+      salt: registered.salt,
+      profileHash: registered.profileHash,
+    };
+    const registryContract =
+      res.data.onchainCall?.contract ??
+      (process.env.NEXT_PUBLIC_STANDING_REGISTRY_ADDRESS?.trim() || "");
+    const data = encodeFunctionData({
+      abi: STANDING_REGISTRY_ABI,
+      functionName: "registerAgent",
+      args: [BigInt(onchainArgs.agentId), onchainArgs.salt, onchainArgs.profileHash],
+    });
+    const to = ADDRESS_RE.test(registryContract)
+      ? registryContract
+      : "<STANDING_REGISTRY_ADDRESS>";
+
+    setLastRegisteredFleet({
+      name: registered.name,
+      agentKey: registered.agentKey,
+      profileHash: registered.profileHash,
+      payloadJson: JSON.stringify({ to, chainId: BSC_CHAIN_ID, data }, null, 2),
+      prompt: buildAgentRegisterPrompt({
+        apiBaseUrl,
+        registryAddress: registryContract,
+        agentId: onchainArgs.agentId,
+        salt: onchainArgs.salt,
+        profileHash: onchainArgs.profileHash,
+        calldata: data,
+        fleetName: registered.name,
+      }),
+    });
+
     setFleetName("");
     setFleetDesc("");
-    setFleetMessage("Fleet agent registered and added to your principal profile.");
+    setFleetExecutor("");
+    setFleetMessage("Fleet agent registered. Broadcast registerAgent on BSC to anchor on-chain.");
     await loadDashboard();
-  }
-
-  function computeMandateParams() {
-    const allowedActions = mandateActions
-      .split(",")
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0);
-    const maxPerJobUsd = Math.max(0, Math.round(Number(mandateMaxPerJob) || 0));
-    const maxMonthlyUsd = Math.max(0, Math.round(Number(mandateMaxMonthly) || 0));
-    const days = Math.max(1, Math.min(365, Math.round(Number(mandateExpiryDays) || 90)));
-    const expiresAt = Math.floor(Date.now() / 1000) + days * 86400;
-    const allowedActionsHash = keccak256(
-      toBytes(canonicalizeJson(allowedActions))
-    ).toLowerCase() as `0x${string}`;
-    return {
-      title: mandateTitle.trim() || "Scoped Operational Mandate",
-      allowedActions,
-      allowedActionsHash,
-      maxPerJobUsd,
-      maxMonthlyUsd,
-      expiresAt,
-    };
   }
 
   async function handleSignAndPublishMandate() {
     if (!dashboard) return;
     setMandateError(null);
     setMandateMessage(null);
-    const provider = getInjectedProvider();
-    if (!provider) {
-      setMandateError("No injected wallet found. Sign StandingMandate externally and paste the 0x signature below.");
-      return;
-    }
-    const params = computeMandateParams();
-    if (params.allowedActions.length === 0) {
-      setMandateError("Specify at least one allowed action.");
-      return;
-    }
+    setMandateWalletMismatch(false);
+
+    const pinned = preparedMandate ?? buildPinnedMandate();
+    if (!pinned) return;
+    setPreparedMandate(pinned);
 
     setMandateSubmitting(true);
     try {
-      const accounts = (await provider.request({
-        method: "eth_requestAccounts",
-      })) as string[];
-      const signer = accounts[0];
-      if (!signer || signer.toLowerCase() !== dashboard.address.toLowerCase()) {
-        throw new Error(`Connect principal wallet ${dashboard.address} to sign your mandate.`);
+      const signer = await requestAccounts();
+      if (signer.toLowerCase() !== dashboard.address.toLowerCase()) {
+        setMandateWalletMismatch(true);
+        throw new Error(
+          `Connected wallet (${truncateHex(signer)}) does not match your Agent ID principal (${truncateHex(dashboard.address)}).`
+        );
       }
 
-      const chainIdHex = (await provider.request({ method: "eth_chainId" })) as string;
-      if (parseInt(chainIdHex, 16) !== BSC_CHAIN_ID) {
-        await provider.request({
-          method: "wallet_switchEthereumChain",
-          params: [{ chainId: "0x38" }],
-        });
-      }
-
-      const typedData = {
-        types: {
-          EIP712Domain: [
-            { name: "name", type: "string" },
-            { name: "version", type: "string" },
-            { name: "chainId", type: "uint256" },
-            { name: "verifyingContract", type: "address" },
-          ],
-          StandingMandate: [
-            { name: "wallet", type: "address" },
-            { name: "agentId", type: "uint256" },
-            { name: "title", type: "string" },
-            { name: "maxPerJobUsd", type: "uint256" },
-            { name: "maxMonthlyUsd", type: "uint256" },
-            { name: "allowedActionsHash", type: "bytes32" },
-            { name: "expiresAt", type: "uint256" },
-          ],
-        },
-        primaryType: "StandingMandate",
-        domain: STANDING_EIP712_DOMAIN,
-        message: {
-          wallet: getAddress(dashboard.address),
-          agentId: dashboard.agentId,
-          title: params.title,
-          maxPerJobUsd: String(params.maxPerJobUsd),
-          maxMonthlyUsd: String(params.maxMonthlyUsd),
-          allowedActionsHash: params.allowedActionsHash,
-          expiresAt: String(params.expiresAt),
-        },
-      };
-
-      const sig = (await provider.request({
-        method: "eth_signTypedData_v4",
-        params: [signer, JSON.stringify(typedData)],
-      })) as `0x${string}`;
+      const sig = await signTypedDataV4(signer, pinned.typedDataJson);
       setMandateSignature(sig);
 
       const res = await publishMandate(
         {
-          title: params.title,
-          maxPerJobUsd: params.maxPerJobUsd,
-          maxMonthlyUsd: params.maxMonthlyUsd,
-          allowedActions: params.allowedActions,
-          executorAddress: /^0x[0-9a-fA-F]{40}$/.test(mandateExecutor.trim())
-            ? (mandateExecutor.trim().toLowerCase() as `0x${string}`)
-            : undefined,
-          expiresAt: params.expiresAt,
+          title: pinned.title,
+          maxPerJobUsd: pinned.maxPerJobUsd,
+          maxMonthlyUsd: pinned.maxMonthlyUsd,
+          allowedActions: pinned.allowedActions,
+          ...(pinned.executorAddress !== undefined
+            ? { executorAddress: pinned.executorAddress }
+            : {}),
+          expiresAt: pinned.expiresAt,
           signature: sig,
         },
         apiKey || null
@@ -261,6 +489,7 @@ export default function DashboardPage() {
         setMandateError(res.error?.message ?? "Failed to publish signed mandate.");
       } else {
         setMandateMessage("EIP-712 mandate verified and published. Authority subscore updated.");
+        setPreparedMandate(null);
         await loadDashboard();
       }
     } catch (err) {
@@ -275,7 +504,14 @@ export default function DashboardPage() {
     if (!dashboard) return;
     setMandateError(null);
     setMandateMessage(null);
-    const params = computeMandateParams();
+    setMandateWalletMismatch(false);
+
+    if (!preparedMandate) {
+      setMandateError(
+        "Click Prepare EIP-712 Mandate first so the signed expiresAt timestamp is pinned."
+      );
+      return;
+    }
     if (!/^0x[0-9a-fA-F]+$/.test(mandateSignature.trim())) {
       setMandateError("Provide a valid hex EIP-712 StandingMandate signature (0x...).");
       return;
@@ -284,14 +520,14 @@ export default function DashboardPage() {
     setMandateSubmitting(true);
     const res = await publishMandate(
       {
-        title: params.title,
-        maxPerJobUsd: params.maxPerJobUsd,
-        maxMonthlyUsd: params.maxMonthlyUsd,
-        allowedActions: params.allowedActions,
-        executorAddress: /^0x[0-9a-fA-F]{40}$/.test(mandateExecutor.trim())
-          ? (mandateExecutor.trim().toLowerCase() as `0x${string}`)
-          : undefined,
-        expiresAt: params.expiresAt,
+        title: preparedMandate.title,
+        maxPerJobUsd: preparedMandate.maxPerJobUsd,
+        maxMonthlyUsd: preparedMandate.maxMonthlyUsd,
+        allowedActions: preparedMandate.allowedActions,
+        ...(preparedMandate.executorAddress !== undefined
+          ? { executorAddress: preparedMandate.executorAddress }
+          : {}),
+        expiresAt: preparedMandate.expiresAt,
         signature: mandateSignature.trim() as `0x${string}`,
       },
       apiKey || null
@@ -303,6 +539,8 @@ export default function DashboardPage() {
       return;
     }
     setMandateMessage("Signed mandate published. Authority subscore updated.");
+    setPreparedMandate(null);
+    setMandateSignature("");
     await loadDashboard();
   }
 
@@ -333,7 +571,9 @@ export default function DashboardPage() {
           </label>
           <input
             id="dashboard-api-key"
+            name="standingApiKey"
             type="password"
+            autoComplete="new-password"
             className="input mono"
             placeholder="stk_..."
             value={apiKey}
@@ -349,6 +589,15 @@ export default function DashboardPage() {
           </Link>
         </div>
       </form>
+
+      {unauthenticated && !dashboard && (
+        <div className="banner-offline" role="status">
+          Not authenticated. Claim your Agent ID on{" "}
+          <Link href="/claim" className="inline-link">/claim</Link> or paste your{" "}
+          <code className="mono">stk_...</code> bearer API key above, then click{" "}
+          <strong>Load Dashboard</strong>.
+        </div>
+      )}
 
       {error && (
         <div className="banner-offline" role="alert">
@@ -436,31 +685,54 @@ export default function DashboardPage() {
                       <tr>
                         <th>Name</th>
                         <th>Agent Key</th>
+                        <th>Executor</th>
                         <th>Status</th>
                         <th>Tx</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {dashboard.fleetAgents.map((f) => (
-                        <tr key={f.agentKey}>
-                          <td>{f.name}</td>
-                          <td className="mono" style={{ fontSize: "0.76rem" }}>
-                            {truncateHex(f.agentKey, 8, 6)}
-                          </td>
-                          <td>
-                            <span className="pill pill-green">{f.status}</span>
-                          </td>
-                          <td className="mono" style={{ fontSize: "0.76rem" }}>
-                            {f.registerTxHash ? (
-                              <a href={bscScanTxUrl(f.registerTxHash)} target="_blank" rel="noreferrer">
-                                {truncateHex(f.registerTxHash, 6, 4)} ↗
-                              </a>
-                            ) : (
-                              "—"
-                            )}
-                          </td>
-                        </tr>
-                      ))}
+                      {dashboard.fleetAgents.map((f) => {
+                        const executorAddr = extractExecutorAddress(f.profileJson);
+                        return (
+                          <tr key={f.agentKey}>
+                            <td>{f.name}</td>
+                            <td className="mono" style={{ fontSize: "0.76rem" }}>
+                              {truncateHex(f.agentKey, 8, 6)}
+                            </td>
+                            <td className="mono" style={{ fontSize: "0.76rem", whiteSpace: "nowrap" }}>
+                              {executorAddr ? (
+                                <a
+                                  href={bscScanAddressUrl(executorAddr)}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="nowrap-link"
+                                >
+                                  {truncateHex(executorAddr, 6, 4)} ↗
+                                </a>
+                              ) : (
+                                "—"
+                              )}
+                            </td>
+                            <td>
+                              <span className="pill pill-green">{f.status}</span>
+                            </td>
+                            <td className="mono" style={{ fontSize: "0.76rem", whiteSpace: "nowrap" }}>
+                              {f.registerTxHash ? (
+                                <a
+                                  href={bscScanTxUrl(f.registerTxHash)}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="nowrap-link"
+                                >
+                                  {truncateHex(f.registerTxHash, 6, 4)} ↗
+                                </a>
+                              ) : (
+                                "—"
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -506,8 +778,26 @@ export default function DashboardPage() {
                     onChange={(e) => setFleetCaps(e.target.value)}
                   />
                 </div>
+                <div>
+                  <label htmlFor="dash-fleet-executor" className="field-label">
+                    Executor Address (optional) — Dedicated hot wallet distinct from your principal Agentic Wallet (+10 Authority)
+                  </label>
+                  <input
+                    id="dash-fleet-executor"
+                    className="input mono"
+                    type="text"
+                    placeholder="0x..."
+                    value={fleetExecutor}
+                    onChange={(e) => setFleetExecutor(e.target.value)}
+                  />
+                </div>
+                {fleetError && (
+                  <div className="banner-danger" role="alert">
+                    {fleetError}
+                  </div>
+                )}
                 {fleetMessage && (
-                  <div className="pill pill-green" role="status">
+                  <div className="banner-success" role="status">
                     {fleetMessage}
                   </div>
                 )}
@@ -515,11 +805,57 @@ export default function DashboardPage() {
                   {fleetSubmitting ? "Registering..." : "Add Fleet Agent"}
                 </button>
               </form>
+
+              {lastRegisteredFleet && (
+                <div className="kv-item stack-sm" aria-label="Registered fleet on-chain calldata">
+                  <div className="row-between">
+                    <span className="kv-label" style={{ margin: 0 }}>
+                      On-Chain Anchor Calldata · {lastRegisteredFleet.name}
+                    </span>
+                    <div className="row-gap">
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() =>
+                          copyToClipboard("dash-fleet-calldata", lastRegisteredFleet.payloadJson)
+                        }
+                      >
+                        {copiedId === "dash-fleet-calldata" ? "Copied Calldata" : "Copy Calldata"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        onClick={() =>
+                          copyToClipboard("dash-fleet-prompt", lastRegisteredFleet.prompt)
+                        }
+                      >
+                        {copiedId === "dash-fleet-prompt"
+                          ? "Copied Agent Register Prompt"
+                          : "Copy Agent Register Prompt"}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="mono" style={{ fontSize: "0.75rem", color: "var(--ink-secondary)" }}>
+                    agentKey: {lastRegisteredFleet.agentKey}
+                  </div>
+                  <div className="mono" style={{ fontSize: "0.75rem", color: "var(--ink-secondary)" }}>
+                    profileHash: {lastRegisteredFleet.profileHash}
+                  </div>
+                  <pre className="code-block">{lastRegisteredFleet.payloadJson}</pre>
+                </div>
+              )}
             </section>
 
             <section className="card stack-md" aria-label="Publish signed agent mandate">
               <div className="card-header" style={{ marginBottom: 0 }}>
-                <h2 className="card-title">Publish EIP-712 Mandate</h2>
+                <div>
+                  <h2 className="card-title">Publish EIP-712 Mandate</h2>
+                  <p className="field-hint" style={{ marginTop: "4px" }}>
+                    Sign with your Binance Agentic Wallet (<code className="mono">baw</code>).
+                    Enable Developer Mode in{" "}
+                    <strong>Binance App &rarr; Agentic Wallet &rarr; Settings</strong>.
+                  </p>
+                </div>
                 <span className="pill">+10 Authority</span>
               </div>
 
@@ -533,7 +869,10 @@ export default function DashboardPage() {
                     className="input"
                     type="text"
                     value={mandateTitle}
-                    onChange={(e) => setMandateTitle(e.target.value)}
+                    onChange={(e) => {
+                      setMandateTitle(e.target.value);
+                      clearPreparedMandate();
+                    }}
                     required
                   />
                 </div>
@@ -548,7 +887,10 @@ export default function DashboardPage() {
                       min={0}
                       className="input mono"
                       value={mandateMaxPerJob}
-                      onChange={(e) => setMandateMaxPerJob(e.target.value)}
+                      onChange={(e) => {
+                        setMandateMaxPerJob(e.target.value);
+                        clearPreparedMandate();
+                      }}
                       required
                     />
                   </div>
@@ -562,7 +904,10 @@ export default function DashboardPage() {
                       min={0}
                       className="input mono"
                       value={mandateMaxMonthly}
-                      onChange={(e) => setMandateMaxMonthly(e.target.value)}
+                      onChange={(e) => {
+                        setMandateMaxMonthly(e.target.value);
+                        clearPreparedMandate();
+                      }}
                       required
                     />
                   </div>
@@ -577,7 +922,10 @@ export default function DashboardPage() {
                       max={365}
                       className="input mono"
                       value={mandateExpiryDays}
-                      onChange={(e) => setMandateExpiryDays(e.target.value)}
+                      onChange={(e) => {
+                        setMandateExpiryDays(e.target.value);
+                        clearPreparedMandate();
+                      }}
                       required
                     />
                   </div>
@@ -591,7 +939,10 @@ export default function DashboardPage() {
                     className="input"
                     type="text"
                     value={mandateActions}
-                    onChange={(e) => setMandateActions(e.target.value)}
+                    onChange={(e) => {
+                      setMandateActions(e.target.value);
+                      clearPreparedMandate();
+                    }}
                     required
                   />
                 </div>
@@ -605,49 +956,179 @@ export default function DashboardPage() {
                     type="text"
                     placeholder="0x..."
                     value={mandateExecutor}
-                    onChange={(e) => setMandateExecutor(e.target.value)}
+                    onChange={(e) => {
+                      setMandateExecutor(e.target.value);
+                      clearPreparedMandate();
+                    }}
                   />
                 </div>
-                <div>
-                  <label htmlFor="mandate-sig" className="field-label">
-                    EIP-712 StandingMandate Signature (0x...)
-                  </label>
-                  <input
-                    id="mandate-sig"
-                    className="input mono"
-                    type="text"
-                    placeholder="0x..."
-                    value={mandateSignature}
-                    onChange={(e) => setMandateSignature(e.target.value)}
-                  />
+
+                <div className="stack-sm">
+                  <div className="row-between">
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={handlePrepareMandate}
+                      disabled={mandateSubmitting}
+                    >
+                      Prepare EIP-712 Mandate
+                    </button>
+                    {preparedMandate && (
+                      <span className="pill pill-green mono">
+                        Pinned expiresAt: {preparedMandate.expiresAt}
+                      </span>
+                    )}
+                  </div>
+
+                  {preparedMandate && (
+                    <div className="stack-sm">
+                      <div style={{ fontSize: "0.8rem", color: "var(--ink-secondary)" }}>
+                        Expires{" "}
+                        <span className="mono">
+                          {formatUtcTimestamp(
+                            new Date(preparedMandate.expiresAt * 1000).toISOString()
+                          )}
+                        </span>
+                        . Enable Developer Mode in{" "}
+                        <span className="mono">
+                          Binance App -&gt; Agentic Wallet -&gt; Settings -&gt; Developer Mode
+                        </span>
+                        .
+                      </div>
+
+                      <div className="row-gap">
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          onClick={() =>
+                            copyToClipboard("agent-mandate-prompt", preparedMandate.prompt)
+                          }
+                        >
+                          {copiedId === "agent-mandate-prompt"
+                            ? "Copied Agent Mandate Prompt"
+                            : "Copy Agent Mandate Prompt"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() =>
+                            copyToClipboard("mandate-eip712-json", preparedMandate.typedDataJson)
+                          }
+                        >
+                          {copiedId === "mandate-eip712-json"
+                            ? "Copied JSON"
+                            : "Copy EIP-712 JSON"}
+                        </button>
+                      </div>
+
+                      <details className="collapsible-box">
+                        <summary className="collapsible-summary">
+                          <span>Inspect Pinned StandingMandate EIP-712 JSON</span>
+                          <span className="pill">Expand</span>
+                        </summary>
+                        <pre className="code-block" style={{ marginTop: "10px" }}>
+                          {preparedMandate.typedDataJson}
+                        </pre>
+                      </details>
+
+                      <div>
+                        <label htmlFor="mandate-sig" className="field-label">
+                          Manual Signature Submit (uses exact pinned expiresAt)
+                        </label>
+                        <input
+                          id="mandate-sig"
+                          className="input mono"
+                          type="text"
+                          placeholder="0x..."
+                          value={mandateSignature}
+                          onChange={(e) => setMandateSignature(e.target.value)}
+                        />
+                      </div>
+
+                      <div>
+                        <button
+                          type="submit"
+                          className="btn btn-primary btn-sm"
+                          disabled={mandateSubmitting || !mandateSignature.trim()}
+                        >
+                          {mandateSubmitting
+                            ? "Publishing..."
+                            : "Verify & Publish Pinned Mandate"}
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
+
+                <details className="collapsible-box">
+                  <summary className="collapsible-summary">
+                    <span>External / Local Dev Wallet (MetaMask / Anvil)</span>
+                    <span className="pill">Dev fallback</span>
+                  </summary>
+                  <div className="stack-sm" style={{ marginTop: "10px" }}>
+                    <div className="row-between">
+                      {wallet.status === "connected" && wallet.address ? (
+                        <div className="row-gap" style={{ gap: "8px" }}>
+                          <span className="pill pill-green">
+                            {walletKindLabel(wallet.kind)} · {truncateHex(wallet.address)}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={handleDisconnectWallet}
+                          >
+                            Disconnect
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="row-gap">
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={handleConnectInjected}
+                            disabled={wallet.status === "connecting"}
+                          >
+                            Connect Local Dev Wallet
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="row-gap">
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={handleSignAndPublishMandate}
+                        disabled={mandateSubmitting}
+                      >
+                        {mandateSubmitting ? "Signing..." : "Sign & Publish with Dev Wallet"}
+                      </button>
+                    </div>
+                  </div>
+                </details>
+
                 {mandateError && (
                   <div className="banner-danger" role="alert">
                     {mandateError}
                   </div>
                 )}
+
+                {mandateWalletMismatch && (
+                  <div className="disclaimer-box stack-sm" role="note">
+                    <div>
+                      <strong>Connected your main Binance MPC wallet?</strong> Binance binds Agent
+                      IDs to your isolated <strong>Agentic Wallet</strong> (Keyless Wallet), not
+                      your main MPC wallet. Use <strong>Prepare EIP-712 Mandate</strong> above and
+                      sign with your <code className="mono">baw</code> agent instead.
+                    </div>
+                  </div>
+                )}
+
                 {mandateMessage && (
                   <div className="banner-success" role="status">
                     {mandateMessage}
                   </div>
                 )}
-                <div className="row-gap">
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    onClick={handleSignAndPublishMandate}
-                    disabled={mandateSubmitting}
-                  >
-                    {mandateSubmitting ? "Signing..." : "Sign & Publish with Wallet"}
-                  </button>
-                  <button
-                    type="submit"
-                    className="btn btn-sm"
-                    disabled={mandateSubmitting || !mandateSignature.trim()}
-                  >
-                    Submit Pasted Signature
-                  </button>
-                </div>
               </form>
             </section>
           </div>

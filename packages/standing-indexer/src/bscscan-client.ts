@@ -632,8 +632,134 @@ export class BscScanClient {
 
     const linkedRecords = storage.listAgentAddresses(agent.agentId);
     const linkedAddresses = linkedRecords.map((record) => record.address);
-    const result = await this.fetchWalletStats(normalized, { linkedAddresses });
-    storage.upsertWalletStats(result.walletStats);
+    const linkedSet = new Set<string>([
+      normalized.toLowerCase(),
+      ...linkedAddresses.map((a) => a.toLowerCase()),
+    ]);
+
+    const [normalResult, tokenResult] = await Promise.all([
+      this.fetchNormalTransactions(normalized, this.maxBackfillTxs),
+      this.fetchTokenTransfers(normalized, this.maxBackfillTxs),
+    ]);
+
+    const result = this.computeWalletStatsFromHistory(
+      normalized,
+      normalResult.transactions,
+      tokenResult.transfers,
+      {
+        linkedAddresses,
+        truncatedBackfill: normalResult.truncated || tokenResult.truncated,
+      }
+    );
+
+    const existingConduct = storage.listConductEventsByAgentId(agent.agentId, 1000);
+    const seenConductRefs = new Set<string>(existingConduct.map((e) => e.sourceRef));
+
+    storage.runInTransaction(() => {
+      storage.upsertWalletStats(result.walletStats);
+
+      const maxTokenPersist = Math.min(tokenResult.transfers.length, 200);
+      for (let i = 0; i < maxTokenPersist; i += 1) {
+        const tx = tokenResult.transfers[i];
+        if (tx === undefined) {
+          continue;
+        }
+        const contractAddr = tx.contractAddress.toLowerCase();
+        if (
+          contractAddr !== BSC_USDT_CONTRACT.toLowerCase() &&
+          contractAddr !== BSC_USDC_CONTRACT.toLowerCase()
+        ) {
+          continue;
+        }
+        const fromLower = tx.from.toLowerCase();
+        const toLower = tx.to.toLowerCase();
+        if (linkedSet.has(fromLower) && linkedSet.has(toLower)) {
+          continue;
+        }
+        const txHash = tx.hash.toLowerCase() as `0x${string}`;
+        if (!/^0x[0-9a-f]{64}$/.test(txHash)) {
+          continue;
+        }
+        if (storage.getPaymentByTxHash(txHash) !== null) {
+          continue;
+        }
+        const decimals = Math.max(0, Math.min(36, Number.parseInt(tx.tokenDecimal, 10) || 18));
+        const rawVal = BigInt(tx.value);
+        const microUsd =
+          decimals >= 6
+            ? rawVal / 10n ** BigInt(decimals - 6)
+            : rawVal * 10n ** BigInt(6 - decimals);
+        if (microUsd <= 0n) {
+          continue;
+        }
+        const tsSec = Number.parseInt(tx.timeStamp, 10) || 0;
+        const blockNum = Number.parseInt(tx.blockNumber, 10) || 0;
+        storage.insertPayment({
+          id: `pay_bsc_${txHash.slice(2, 22)}`,
+          txHash,
+          chainId: 56,
+          asset: contractAddr as EthereumAddress,
+          fromAddress: fromLower as EthereumAddress,
+          toAddress: toLower as EthereumAddress,
+          amount: microUsd.toString(),
+          blockNumber: blockNum,
+          timestamp: new Date(tsSec * 1000).toISOString(),
+          source: "bscscan_erc20",
+          agentId: agent.agentId,
+        });
+      }
+
+      const maxNormalPersist = Math.min(normalResult.transactions.length, 200);
+      for (let i = 0; i < maxNormalPersist; i += 1) {
+        const tx = normalResult.transactions[i];
+        if (tx === undefined) {
+          continue;
+        }
+        const txHash = tx.hash.toLowerCase();
+        if (!/^0x[0-9a-f]{64}$/.test(txHash)) {
+          continue;
+        }
+        const sourceRef = `bsc:${txHash}`;
+        if (seenConductRefs.has(sourceRef)) {
+          continue;
+        }
+        const fromLower = tx.from.toLowerCase();
+        const toLower = tx.to.toLowerCase();
+        if (linkedSet.has(fromLower) && linkedSet.has(toLower)) {
+          continue;
+        }
+        seenConductRefs.add(sourceRef);
+        const tsSec = Number.parseInt(tx.timeStamp, 10) || 0;
+        const failed = tx.isError === "1" || tx.txreceipt_status === "0";
+        storage.insertConductEvent({
+          id: `cnd_bsc_${txHash.slice(2, 22)}`,
+          agentId: agent.agentId,
+          type: failed ? "failure" : "interaction",
+          severity: failed ? "medium" : "low",
+          source: "bscscan",
+          sourceRef,
+          occurredAt: new Date(tsSec * 1000).toISOString(),
+          metadataJson: JSON.stringify({ blockNumber: tx.blockNumber }),
+        });
+      }
+
+      if (result.latestBlockNumber > 0) {
+        const nowIso = new Date().toISOString();
+        const existingWalletCp = storage.getIndexerCheckpoint("wallet_stats");
+        storage.upsertIndexerCheckpoint({
+          name: "wallet_stats",
+          lastBlock: Math.max(existingWalletCp?.lastBlock ?? 0, result.latestBlockNumber),
+          lastAt: nowIso,
+        });
+        const existingMainCp = storage.getIndexerCheckpoint("bsc_main");
+        storage.upsertIndexerCheckpoint({
+          name: "bsc_main",
+          lastBlock: Math.max(existingMainCp?.lastBlock ?? 0, result.latestBlockNumber),
+          lastAt: nowIso,
+        });
+      }
+    });
+
     return result;
   }
 

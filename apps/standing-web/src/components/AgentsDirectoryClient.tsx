@@ -80,7 +80,7 @@ export function AgentsDirectoryClient({
           <span className="pill">{total} matching agents</span>
         </div>
 
-        <div className="grid-4">
+        <div className="grid-5">
           <div>
             <label htmlFor="filter-q" className="field-label">
               Search (ID / Name / 0x)
@@ -89,7 +89,7 @@ export function AgentsDirectoryClient({
               id="filter-q"
               type="search"
               className="input"
-              placeholder="atlas.ai, 101, 0x..."
+              placeholder="atlas.ai, 1001, 0x..."
               value={q}
               onChange={(e) => setQ(e.target.value)}
             />
@@ -144,10 +144,8 @@ export function AgentsDirectoryClient({
               onChange={(e) => setMinVolume(e.target.value)}
             />
           </div>
-        </div>
 
-        <div className="row-between">
-          <div style={{ width: "220px" }}>
+          <div>
             <label htmlFor="filter-min-age" className="field-label">
               Min Age (Days)
             </label>
@@ -161,8 +159,10 @@ export function AgentsDirectoryClient({
               onChange={(e) => setMinAgeDays(e.target.value)}
             />
           </div>
+        </div>
 
-          <div className="row-gap" style={{ alignSelf: "flex-end" }}>
+        <div className="row-between" style={{ justifyContent: "flex-end" }}>
+          <div className="row-gap">
             <button type="button" className="btn" onClick={resetFilters}>
               Reset
             </button>

@@ -8,6 +8,7 @@
   },
   "scripts": {
     "build": "pnpm -r --if-present build",
+    "tokens:check": "pnpm --filter @standing/web tokens:check",
     "contracts:build": "cd contracts && forge build",
     "contracts:sim": "cd contracts && forge test -vv",
     "standing:sim": "pnpm --filter @standing/sim sim",

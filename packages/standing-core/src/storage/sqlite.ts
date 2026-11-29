@@ -1663,23 +1663,39 @@ export class SqliteStorageAdapter implements StorageAdapter {
 
   public getStatsProof(
     nowIso: string = new Date().toISOString(),
-    proofLimit: number = MAX_LIST_LIMIT
+    proofLimit: number = MAX_LIST_LIMIT,
+    options: { excludeDemo?: boolean } = {}
   ): StatsProof {
     const boundedLimit = Math.min(Math.max(1, proofLimit), MAX_LIST_LIMIT);
+    const excludeDemo = options.excludeDemo === true;
 
     const claimantsRows = this.db
-      .prepare("SELECT DISTINCT address FROM claims")
+      .prepare(
+        excludeDemo
+          ? "SELECT DISTINCT c.address FROM claims c LEFT JOIN agents a ON a.agent_id = c.agent_id WHERE c.id NOT LIKE 'clm_demo_%' AND (a.token_uri IS NULL OR a.token_uri NOT LIKE 'standing-demo://%')"
+          : "SELECT DISTINCT address FROM claims"
+      )
       .all() as SqlRow[];
     const payersRows = this.db
       .prepare(
-        "SELECT DISTINCT p.from_address AS address FROM report_purchases rp INNER JOIN payments p ON p.tx_hash = rp.tx_hash WHERE p.agent_id IS NOT NULL"
+        excludeDemo
+          ? "SELECT DISTINCT p.from_address AS address FROM report_purchases rp INNER JOIN payments p ON p.tx_hash = rp.tx_hash WHERE p.agent_id IS NOT NULL AND p.id NOT LIKE 'pay_demo_%' AND rp.id NOT LIKE 'pur_demo_%'"
+          : "SELECT DISTINCT p.from_address AS address FROM report_purchases rp INNER JOIN payments p ON p.tx_hash = rp.tx_hash WHERE p.agent_id IS NOT NULL"
       )
       .all() as SqlRow[];
     const registrantsRows = this.db
-      .prepare("SELECT DISTINCT principal AS address FROM fleet_agents")
+      .prepare(
+        excludeDemo
+          ? "SELECT DISTINCT f.principal AS address FROM fleet_agents f LEFT JOIN agents a ON a.agent_id = f.agent_id WHERE f.status = 'active' AND f.register_tx_hash IS NOT NULL AND (a.token_uri IS NULL OR a.token_uri NOT LIKE 'standing-demo://%')"
+          : "SELECT DISTINCT principal AS address FROM fleet_agents WHERE status = 'active' AND register_tx_hash IS NOT NULL"
+      )
       .all() as SqlRow[];
     const checkersRows = this.db
-      .prepare("SELECT DISTINCT checker_address AS address FROM report_checks")
+      .prepare(
+        excludeDemo
+          ? "SELECT DISTINCT checker_address AS address FROM report_checks WHERE id NOT LIKE 'chk_demo_%'"
+          : "SELECT DISTINCT checker_address AS address FROM report_checks"
+      )
       .all() as SqlRow[];
 
     const holderSet = new Set<string>();
@@ -1697,20 +1713,40 @@ export class SqliteStorageAdapter implements StorageAdapter {
     }
 
     const totalAgentsRow = this.db
-      .prepare("SELECT COUNT(*) AS cnt FROM agents")
+      .prepare(
+        excludeDemo
+          ? "SELECT COUNT(*) AS cnt FROM agents WHERE token_uri IS NULL OR token_uri NOT LIKE 'standing-demo://%'"
+          : "SELECT COUNT(*) AS cnt FROM agents"
+      )
       .get() as SqlRow | undefined;
     const totalFleetRow = this.db
-      .prepare("SELECT COUNT(*) AS cnt FROM fleet_agents")
+      .prepare(
+        excludeDemo
+          ? "SELECT COUNT(*) AS cnt FROM fleet_agents f LEFT JOIN agents a ON a.agent_id = f.agent_id WHERE f.status = 'active' AND f.register_tx_hash IS NOT NULL AND (a.token_uri IS NULL OR a.token_uri NOT LIKE 'standing-demo://%')"
+          : "SELECT COUNT(*) AS cnt FROM fleet_agents WHERE status = 'active' AND register_tx_hash IS NOT NULL"
+      )
       .get() as SqlRow | undefined;
     const totalReportsRow = this.db
-      .prepare("SELECT COUNT(*) AS cnt FROM reports")
+      .prepare(
+        excludeDemo
+          ? "SELECT COUNT(*) AS cnt FROM reports r LEFT JOIN agents a ON a.agent_id = r.agent_id WHERE a.token_uri IS NULL OR a.token_uri NOT LIKE 'standing-demo://%'"
+          : "SELECT COUNT(*) AS cnt FROM reports"
+      )
       .get() as SqlRow | undefined;
     const totalSoldRow = this.db
-      .prepare("SELECT COUNT(*) AS cnt FROM report_purchases")
+      .prepare(
+        excludeDemo
+          ? "SELECT COUNT(*) AS cnt FROM report_purchases WHERE id NOT LIKE 'pur_demo_%'"
+          : "SELECT COUNT(*) AS cnt FROM report_purchases"
+      )
       .get() as SqlRow | undefined;
 
     const purchaseAmounts = this.db
-      .prepare("SELECT amount FROM report_purchases")
+      .prepare(
+        excludeDemo
+          ? "SELECT amount FROM report_purchases WHERE id NOT LIKE 'pur_demo_%'"
+          : "SELECT amount FROM report_purchases"
+      )
       .all() as SqlRow[];
     let totalMicroUsd = 0n;
     for (let i = 0; i < purchaseAmounts.length; i += 1) {
@@ -1723,11 +1759,38 @@ export class SqliteStorageAdapter implements StorageAdapter {
 
     const proofRows = this.db
       .prepare(
+        excludeDemo
+          ? `
+        SELECT f.principal AS address, f.agent_id AS agent_id, 'register_agent' AS interaction_type, f.register_tx_hash AS tx_hash, f.registered_at AS observed_at
+        FROM fleet_agents f
+        LEFT JOIN agents a ON a.agent_id = f.agent_id
+        WHERE f.status = 'active' AND f.register_tx_hash IS NOT NULL AND (a.token_uri IS NULL OR a.token_uri NOT LIKE 'standing-demo://%')
+        UNION ALL
+        SELECT p.from_address AS address, p.agent_id AS agent_id, 'report_purchase' AS interaction_type, rp.tx_hash AS tx_hash, rp.purchased_at AS observed_at
+        FROM report_purchases rp
+        INNER JOIN payments p ON p.tx_hash = rp.tx_hash
+        WHERE p.agent_id IS NOT NULL AND p.id NOT LIKE 'pay_demo_%' AND rp.id NOT LIKE 'pur_demo_%'
+        UNION ALL
+        SELECT
+          rc.checker_address AS address,
+          (SELECT a.agent_id FROM agents a WHERE a.address = rc.checker_address ORDER BY a.created_at ASC LIMIT 1) AS agent_id,
+          'report_check' AS interaction_type,
+          rc.tx_hash AS tx_hash,
+          rc.checked_at AS observed_at
+        FROM report_checks rc
+        WHERE rc.id NOT LIKE 'chk_demo_%'
+        UNION ALL
+        SELECT c.address AS address, c.agent_id AS agent_id, 'claim' AS interaction_type, NULL AS tx_hash, c.used_at AS observed_at
+        FROM claims c
+        LEFT JOIN agents a ON a.agent_id = c.agent_id
+        WHERE c.id NOT LIKE 'clm_demo_%' AND (a.token_uri IS NULL OR a.token_uri NOT LIKE 'standing-demo://%')
+        ORDER BY observed_at DESC
+        LIMIT ?
         `
-        SELECT address, agent_id, 'register_agent' AS interaction_type, register_tx_hash AS tx_hash, registered_at AS observed_at
-        FROM (
-          SELECT principal AS address, agent_id, register_tx_hash, registered_at FROM fleet_agents
-        )
+          : `
+        SELECT principal AS address, agent_id, 'register_agent' AS interaction_type, register_tx_hash AS tx_hash, registered_at AS observed_at
+        FROM fleet_agents
+        WHERE status = 'active' AND register_tx_hash IS NOT NULL
         UNION ALL
         SELECT p.from_address AS address, p.agent_id AS agent_id, 'report_purchase' AS interaction_type, rp.tx_hash AS tx_hash, rp.purchased_at AS observed_at
         FROM report_purchases rp

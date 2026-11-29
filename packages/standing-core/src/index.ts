@@ -5,6 +5,7 @@ export * from "./canonical.js";
 export * from "./browser-verify.js";
 export * from "./security.js";
 export * from "./scoring.js";
+export * from "./evidence.js";
 export * from "./signing.js";
 export * from "./eip712.js";
 export * from "./contracts.js";

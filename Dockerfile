@@ -32,5 +32,7 @@ COPY --from=build /app/packages/standing-indexer/node_modules ./packages/standin
 COPY --from=build /app/packages/standing-api/package.json ./packages/standing-api/
 COPY --from=build /app/packages/standing-api/dist ./packages/standing-api/dist
 COPY --from=build /app/packages/standing-api/node_modules ./packages/standing-api/node_modules
+COPY scripts/start-backend.sh ./scripts/start-backend.sh
+RUN chmod +x ./scripts/start-backend.sh
 EXPOSE 4000
-CMD ["node", "packages/standing-api/dist/server.js"]
+CMD ["./scripts/start-backend.sh"]

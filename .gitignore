@@ -15,4 +15,7 @@ contracts/broadcast
 IDEA_*.md
 STRATEGY_*.md
 AUDIT_*.md
+.agents/
+skills-lock.json
+standing-report.json
 IDEA_*.md

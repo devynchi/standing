@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { encodeFunctionData } from "viem";
 import {
   BSC_CHAIN_ID,
@@ -9,7 +9,18 @@ import {
   type PaymentProof,
   type X402Challenge,
 } from "@standing/core/browser";
-import { bscScanAddressUrl, formatUsdtUnits } from "@/lib/format";
+import { bscScanAddressUrl, formatUsdtUnits, truncateHex } from "@/lib/format";
+import {
+  connectInjectedWallet,
+  connectWalletConnect,
+  disconnectWallet,
+  getWalletSnapshot,
+  requestAccounts,
+  sendTransaction,
+  subscribeWalletState,
+  walletKindLabel,
+  type WalletSnapshot,
+} from "@/lib/wallet";
 
 const ERC20_TRANSFER_FN_ABI = [
   {
@@ -23,16 +34,6 @@ const ERC20_TRANSFER_FN_ABI = [
     outputs: [{ name: "", type: "bool" }],
   },
 ] as const;
-
-interface EthereumProvider {
-  request(args: { method: string; params?: unknown[] }): Promise<unknown>;
-}
-
-function getInjectedProvider(): EthereumProvider | null {
-  if (typeof window === "undefined") return null;
-  const candidate = (window as unknown as { ethereum?: EthereumProvider }).ethereum;
-  return candidate && typeof candidate.request === "function" ? candidate : null;
-}
 
 interface PaymentModalProps {
   open: boolean;
@@ -59,11 +60,26 @@ export function PaymentModal({
   const amountUnits = accept?.maxAmountRequired ?? REPORT_PRICE_USDT_UNITS;
   const timeoutSec = accept?.maxTimeoutSeconds ?? 300;
 
+  const [wallet, setWallet] = useState<WalletSnapshot>(() => getWalletSnapshot());
   const [txHash, setTxHash] = useState("");
   const [payer, setPayer] = useState("");
   const [localError, setLocalError] = useState<string | null>(null);
   const [walletSending, setWalletSending] = useState(false);
   const [copiedField, setCopiedField] = useState<string | null>(null);
+
+  useEffect(() => {
+    const initial = getWalletSnapshot();
+    setWallet(initial);
+    if (initial.address) {
+      setPayer((prev) => (prev ? prev : initial.address ?? ""));
+    }
+    return subscribeWalletState((next) => {
+      setWallet(next);
+      if (next.status === "connected" && next.address) {
+        setPayer(next.address);
+      }
+    });
+  }, []);
 
   if (!open) return null;
 
@@ -77,35 +93,41 @@ export function PaymentModal({
     }
   }
 
+  async function handleConnectInjected() {
+    setLocalError(null);
+    try {
+      const snap = await connectInjectedWallet();
+      if (snap.address) {
+        setPayer(snap.address);
+      }
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : "Wallet connection failed.");
+    }
+  }
+
+  async function handleConnectWalletConnect() {
+    setLocalError(null);
+    try {
+      const snap = await connectWalletConnect();
+      if (snap.address) {
+        setPayer(snap.address);
+      }
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : "WalletConnect pairing failed.");
+    }
+  }
+
+  async function handleDisconnectWallet() {
+    setLocalError(null);
+    await disconnectWallet();
+  }
+
   async function handleSendWithWallet() {
     setLocalError(null);
-    const provider = getInjectedProvider();
-    if (!provider) {
-      setLocalError("No injected EIP-1193 wallet found. Send USDT on BSC and paste your tx hash below.");
-      return;
-    }
     setWalletSending(true);
     try {
-      const accounts = (await provider.request({
-        method: "eth_requestAccounts",
-      })) as string[];
-      const from = accounts[0];
-      if (!from || !/^0x[0-9a-fA-F]{40}$/.test(from)) {
-        throw new Error("Wallet returned no valid address.");
-      }
+      const from = await requestAccounts();
       setPayer(from);
-
-      const chainIdHex = (await provider.request({ method: "eth_chainId" })) as string;
-      if (parseInt(chainIdHex, 16) !== BSC_CHAIN_ID) {
-        try {
-          await provider.request({
-            method: "wallet_switchEthereumChain",
-            params: [{ chainId: "0x38" }],
-          });
-        } catch {
-          throw new Error("Please switch your wallet to BNB Smart Chain (Chain ID 56).");
-        }
-      }
 
       const data = encodeFunctionData({
         abi: ERC20_TRANSFER_FN_ABI,
@@ -113,20 +135,13 @@ export function PaymentModal({
         args: [payTo as `0x${string}`, BigInt(amountUnits)],
       });
 
-      const sentHash = (await provider.request({
-        method: "eth_sendTransaction",
-        params: [
-          {
-            from,
-            to: asset,
-            data,
-          },
-        ],
-      })) as string;
+      const sentHash = await sendTransaction({
+        from,
+        to: asset as `0x${string}`,
+        data,
+      });
 
-      if (typeof sentHash === "string" && /^0x[0-9a-fA-F]{64}$/.test(sentHash)) {
-        setTxHash(sentHash);
-      }
+      setTxHash(sentHash);
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : "Wallet transaction cancelled.");
     } finally {
@@ -174,7 +189,11 @@ export function PaymentModal({
         <div className="row-between">
           <div>
             <div className="page-eyebrow">HTTP 402 · x402 ON-CHAIN SETTLEMENT</div>
-            <h2 id="x402-modal-title" style={{ margin: 0, fontSize: "1.2rem" }}>
+            <h2
+              id="x402-modal-title"
+              className="editorial-heading"
+              style={{ margin: 0, fontSize: "1.55rem" }}
+            >
               Unlock Signed Credit Report
             </h2>
           </div>
@@ -209,7 +228,7 @@ export function PaymentModal({
               Timeout {timeoutSec}s
             </div>
           </div>
-          <div className="kv-item">
+          <div className="kv-item kv-span-full">
             <div className="kv-label">Resource</div>
             <div className="kv-value">{resourceLabel}</div>
           </div>
@@ -257,18 +276,58 @@ export function PaymentModal({
           </div>
         </div>
 
-        <div className="row-between">
-          <span style={{ fontSize: "0.82rem", color: "var(--ink-secondary)" }}>
-            Step 1: Transfer {formatUsdtUnits(amountUnits)} on BSC to treasury
-          </span>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={handleSendWithWallet}
-            disabled={walletSending || submitting}
-          >
-            {walletSending ? "Opening Wallet..." : "Pay with Injected Wallet"}
-          </button>
+        <div className="stack-sm">
+          <div className="row-between">
+            <span style={{ fontSize: "0.82rem", color: "var(--ink-secondary)" }}>
+              Step 1: Transfer {formatUsdtUnits(amountUnits)} on BSC to treasury
+            </span>
+            {wallet.status === "connected" && wallet.address && (
+              <div className="row-gap" style={{ gap: "6px" }}>
+                <span className="pill pill-green">
+                  {walletKindLabel(wallet.kind)} · {truncateHex(wallet.address)}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={handleDisconnectWallet}
+                  disabled={walletSending || submitting}
+                >
+                  Disconnect
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="row-gap">
+            {wallet.status !== "connected" && (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={handleConnectInjected}
+                  disabled={wallet.status === "connecting" || walletSending || submitting}
+                >
+                  Connect Browser / Binance App Wallet
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={handleConnectWalletConnect}
+                  disabled={wallet.status === "connecting" || walletSending || submitting}
+                >
+                  WalletConnect QR (Binance Mobile)
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={handleSendWithWallet}
+              disabled={walletSending || submitting}
+            >
+              {walletSending ? "Sending via Wallet..." : "Pay with Connected Wallet"}
+            </button>
+          </div>
         </div>
 
         <form onSubmit={handleSubmit} className="stack-sm">

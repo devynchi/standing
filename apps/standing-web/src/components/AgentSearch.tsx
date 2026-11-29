@@ -6,11 +6,13 @@ import { useRouter } from "next/navigation";
 interface AgentSearchProps {
   initialQuery?: string;
   placeholder?: string;
+  variant?: "default" | "dock";
 }
 
 export function AgentSearch({
   initialQuery = "",
-  placeholder = "Search by Agent ID (e.g. 101), agent name (atlas.ai), or BSC address (0x...)",
+  placeholder = "Search Agent ID (1001), name (atlas.ai), or 0x address...",
+  variant = "default",
 }: AgentSearchProps) {
   const router = useRouter();
   const [query, setQuery] = useState(initialQuery);
@@ -27,6 +29,34 @@ export function AgentSearch({
       return;
     }
     router.push(`/agents?q=${encodeURIComponent(trimmed)}`);
+  }
+
+  if (variant === "dock") {
+    return (
+      <div className="hero-search-dock">
+        <form
+          onSubmit={handleSubmit}
+          role="search"
+          aria-label="Search Standing agent credit directory"
+          className="hero-search-form"
+        >
+          <label htmlFor="standing-agent-search" className="sr-only">
+            Search Agent ID, name, or BSC address
+          </label>
+          <input
+            id="standing-agent-search"
+            type="search"
+            className="hero-search-input"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder={placeholder}
+          />
+          <button type="submit" className="btn btn-primary">
+            Check Standing
+          </button>
+        </form>
+      </div>
+    );
   }
 
   return (

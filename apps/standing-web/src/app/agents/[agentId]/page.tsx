@@ -13,6 +13,7 @@ import {
   bscScanAddressUrl,
   bscScanTxUrl,
   computeFreshnessStatus,
+  extractExecutorAddress,
   formatUtcTimestamp,
   truncateHex,
 } from "@/lib/format";
@@ -189,8 +190,9 @@ export default async function AgentProfilePage({ params }: AgentProfilePageProps
               <p style={{ margin: 0, fontSize: "0.84rem", color: "var(--ink-secondary)" }}>
                 This agent has not yet anchored a report hash to{" "}
                 <code className="mono">StandingRegistry</code>. Register a fleet agent from{" "}
-                <Link href="/claim">/claim</Link> or <Link href="/dashboard">/dashboard</Link> to
-                enable on-chain report anchoring.
+                <Link href="/claim" className="inline-link">/claim</Link> or{" "}
+                <Link href="/dashboard" className="inline-link">/dashboard</Link> to enable
+                on-chain report anchoring.
               </p>
             )}
           </section>
@@ -233,50 +235,69 @@ export default async function AgentProfilePage({ params }: AgentProfilePageProps
                     <tr>
                       <th>Fleet Name</th>
                       <th>Agent Key</th>
+                      <th>Executor</th>
                       <th>Profile Hash</th>
                       <th>Status</th>
                       <th>Register Tx</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {fleetAgents.map((fleet) => (
-                      <tr key={fleet.agentKey}>
-                        <td>
-                          <strong>{fleet.name}</strong>
-                          {fleet.description && (
-                            <div style={{ fontSize: "0.78rem", color: "var(--ink-muted)" }}>
-                              {fleet.description}
-                            </div>
-                          )}
-                        </td>
-                        <td className="mono" style={{ fontSize: "0.78rem" }}>
-                          {truncateHex(fleet.agentKey, 10, 8)}
-                        </td>
-                        <td className="mono" style={{ fontSize: "0.78rem" }}>
-                          {truncateHex(fleet.profileHash, 10, 8)}
-                        </td>
-                        <td>
-                          <span
-                            className={`pill ${fleet.status === "active" ? "pill-green" : "pill-amber"}`}
-                          >
-                            {fleet.status}
-                          </span>
-                        </td>
-                        <td className="mono" style={{ fontSize: "0.78rem" }}>
-                          {fleet.registerTxHash ? (
-                            <a
-                              href={bscScanTxUrl(fleet.registerTxHash)}
-                              target="_blank"
-                              rel="noreferrer"
+                    {fleetAgents.map((fleet) => {
+                      const executorAddress = extractExecutorAddress(fleet.profileJson);
+                      return (
+                        <tr key={fleet.agentKey}>
+                          <td>
+                            <strong>{fleet.name}</strong>
+                            {fleet.description && (
+                              <div style={{ fontSize: "0.78rem", color: "var(--ink-muted)" }}>
+                                {fleet.description}
+                              </div>
+                            )}
+                          </td>
+                          <td className="mono" style={{ fontSize: "0.78rem" }}>
+                            {truncateHex(fleet.agentKey, 10, 8)}
+                          </td>
+                          <td className="mono" style={{ fontSize: "0.78rem", whiteSpace: "nowrap" }}>
+                            {executorAddress ? (
+                              <a
+                                href={bscScanAddressUrl(executorAddress)}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="nowrap-link"
+                              >
+                                {truncateHex(executorAddress, 8, 6)} ↗
+                              </a>
+                            ) : (
+                              "—"
+                            )}
+                          </td>
+                          <td className="mono" style={{ fontSize: "0.78rem" }}>
+                            {truncateHex(fleet.profileHash, 10, 8)}
+                          </td>
+                          <td>
+                            <span
+                              className={`pill ${fleet.status === "active" ? "pill-green" : "pill-amber"}`}
                             >
-                              {truncateHex(fleet.registerTxHash, 8, 6)} ↗
-                            </a>
-                          ) : (
-                            "—"
-                          )}
-                        </td>
-                      </tr>
-                    ))}
+                              {fleet.status}
+                            </span>
+                          </td>
+                          <td className="mono" style={{ fontSize: "0.78rem", whiteSpace: "nowrap" }}>
+                            {fleet.registerTxHash ? (
+                              <a
+                                href={bscScanTxUrl(fleet.registerTxHash)}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="nowrap-link"
+                              >
+                                {truncateHex(fleet.registerTxHash, 8, 6)} ↗
+                              </a>
+                            ) : (
+                              "—"
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

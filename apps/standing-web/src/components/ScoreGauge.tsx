@@ -60,7 +60,7 @@ export function ScoreGauge({
           <path
             d={bgPath}
             fill="none"
-            stroke="#1f2b3f"
+            stroke="var(--border-hairline)"
             strokeWidth="14"
             strokeLinecap="round"
           />
@@ -73,7 +73,14 @@ export function ScoreGauge({
               strokeLinecap="round"
             />
           )}
-          <circle cx={valPt.x} cy={valPt.y} r="5.5" fill={activeColor} stroke="#080c12" strokeWidth="2" />
+          <circle
+            cx={valPt.x}
+            cy={valPt.y}
+            r="5.5"
+            fill={activeColor}
+            stroke="var(--bg-surface)"
+            strokeWidth="2.5"
+          />
           <text
             x={cx}
             y="84"

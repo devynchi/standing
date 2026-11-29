@@ -1,7 +1,8 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { Grade } from "@standing/core/browser";
+import { COLOR_TOKENS } from "@/design/tokens";
 import { getBadgeUrl } from "@/lib/api";
 import { gradeColorHex } from "@/lib/format";
 
@@ -14,11 +15,20 @@ interface BadgePreviewProps {
 export function BadgePreview({ agentId, score, grade }: BadgePreviewProps) {
   const [imgFailed, setImgFailed] = useState(false);
   const [copied, setCopied] = useState<"html" | "md" | null>(null);
+  const [origin, setOrigin] = useState(
+    process.env.NEXT_PUBLIC_SITE_URL ?? "https://standing.credit"
+  );
+
+  useEffect(() => {
+    if (typeof window !== "undefined" && window.location.origin) {
+      setOrigin(window.location.origin);
+    }
+  }, []);
 
   const badgeUrl = getBadgeUrl(agentId);
-  const profilePath = `/agents/${encodeURIComponent(agentId)}`;
-  const htmlSnippet = `<a href="${profilePath}"><img src="${badgeUrl}" alt="Standing Credit Score ${score} (${grade}) for Agent #${agentId}" /></a>`;
-  const markdownSnippet = `[![Standing Score ${score} ${grade}](${badgeUrl})](${profilePath})`;
+  const profileUrl = `${origin}/agents/${encodeURIComponent(agentId)}`;
+  const htmlSnippet = `<a href="${profileUrl}"><img src="${badgeUrl}" alt="Standing Credit Score ${score} (${grade}) for Agent #${agentId}" /></a>`;
+  const markdownSnippet = `[![Standing Score ${score} ${grade}](${badgeUrl})](${profileUrl})`;
   const colorHex = gradeColorHex(grade);
 
   async function copySnippet(kind: "html" | "md", content: string) {
@@ -65,17 +75,17 @@ export function BadgePreview({ agentId, score, grade }: BadgePreviewProps) {
             role="img"
             aria-label={`Standing Credit Score ${score} Grade ${grade}`}
           >
-            <rect width="122" height="28" rx="4" fill="#141c2b" />
+            <rect width="122" height="28" rx="4" fill={COLOR_TOKENS.badgeLabelBg} />
             <rect x="118" width="118" height="28" rx="4" fill={colorHex} />
             <rect x="118" width="6" height="28" fill={colorHex} />
             <text
               x="60"
               y="18"
               textAnchor="middle"
-              fill="#eef2f8"
+              fill={COLOR_TOKENS.badgeLabelInk}
               fontSize="11"
               fontWeight="700"
-              fontFamily="monospace"
+              fontFamily="var(--font-mono)"
             >
               STANDING
             </text>
@@ -83,10 +93,10 @@ export function BadgePreview({ agentId, score, grade }: BadgePreviewProps) {
               x="177"
               y="18"
               textAnchor="middle"
-              fill="#080c12"
+              fill={COLOR_TOKENS.badgeValueInk}
               fontSize="11"
               fontWeight="700"
-              fontFamily="monospace"
+              fontFamily="var(--font-mono)"
             >
               {score} · {grade}
             </text>
@@ -108,7 +118,7 @@ export function BadgePreview({ agentId, score, grade }: BadgePreviewProps) {
               {copied === "html" ? "Copied" : "Copy HTML"}
             </button>
           </div>
-          <pre className="code-block">{htmlSnippet}</pre>
+          <pre className="code-block-wrap">{htmlSnippet}</pre>
         </div>
 
         <div>
@@ -124,7 +134,7 @@ export function BadgePreview({ agentId, score, grade }: BadgePreviewProps) {
               {copied === "md" ? "Copied" : "Copy Markdown"}
             </button>
           </div>
-          <pre className="code-block">{markdownSnippet}</pre>
+          <pre className="code-block-wrap">{markdownSnippet}</pre>
         </div>
       </div>
     </section>

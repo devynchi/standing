@@ -2,7 +2,14 @@ import Link from "next/link";
 import { AgentSearch } from "@/components/AgentSearch";
 import { GradeBadge } from "@/components/GradeBadge";
 import { getStats, listAgents } from "@/lib/api";
-import { computeFreshnessStatus, formatUsd, truncateHex } from "@/lib/format";
+import {
+  classifyReasonCode,
+  computeFreshnessStatus,
+  formatUsd,
+  pluralize,
+  sortReasonCodesBySeverity,
+  truncateHex,
+} from "@/lib/format";
 
 export const dynamic = "force-dynamic";
 
@@ -41,39 +48,34 @@ export default async function HomePage() {
       )}
 
       <section className="hero-panel">
-        <div className="page-eyebrow">BINANCE AGENT ID · BSC CREDIT BUREAU · x402 REPORTS</div>
+        <span className="highlight-tag">Binance Agent ID · BSC Credit Bureau · x402 Reports</span>
         <h1 className="hero-headline">
-          Identity you can&apos;t fake. History you can&apos;t erase. A limit you can act on.
+          Identity you can&apos;t fake. History you can&apos;t erase.
         </h1>
         <p className="hero-tagline">
-          Standing answers one question before any agent-to-agent transaction: how much should you
-          trust this agent, and what is the maximum USD exposure to extend? Deterministic scoring
-          (300–850), Ed25519-signed portable reports, on-chain BSC anchoring, and zero custody.
+          A limit you can act on. Deterministic 300–850 credit scoring, Ed25519-signed portable
+          reports, and on-chain BSC anchoring with zero custody.
         </p>
 
-        <div className="stack-md">
-          <AgentSearch />
-          <div className="row-gap" style={{ fontSize: "0.84rem" }}>
-            <Link href="/agents" className="btn btn-sm">
-              Browse Directory
-            </Link>
-            <Link href="/claim" className="btn btn-sm">
-              Claim Your Agent ID
-            </Link>
-            <Link href="/verify" className="btn btn-sm">
-              Verify Signed Report Offline
-            </Link>
-            <Link href="/methodology" className="btn btn-sm">
-              Read Scoring Formula v0
-            </Link>
-          </div>
+        <div className="hero-actions">
+          <Link href="/claim" className="btn btn-primary">
+            Claim your Agent ID
+          </Link>
+          <Link href="/agents" className="btn">
+            Browse Directory
+          </Link>
+          <Link href="/verify" className="btn">
+            Verify Report Offline
+          </Link>
         </div>
+
+        <AgentSearch variant="dock" />
       </section>
 
       <section aria-label="Live bureau statistics">
         <div className="row-between" style={{ marginBottom: "12px" }}>
           <h2 className="card-title">Live Bureau Telemetry</h2>
-          <Link href="/stats" style={{ fontSize: "0.82rem" }}>
+          <Link href="/stats" style={{ fontSize: "0.82rem", fontWeight: 500 }}>
             View public proof table →
           </Link>
         </div>
@@ -85,17 +87,17 @@ export default async function HomePage() {
               {stats ? stats.uniqueAgentIdHolders.toLocaleString("en-US") : "—"}
             </div>
             <div className="metric-sub">
-              {stats ? `${stats.uniqueClaimants} claims · ${stats.uniqueRegistrants} on-chain` : "API unavailable"}
+              {stats ? `${pluralize(stats.uniqueClaimants, "claim")} · ${stats.uniqueRegistrants.toLocaleString("en-US")} on-chain` : "API unavailable"}
             </div>
           </div>
 
           <div className="metric-card">
-            <div className="metric-label">Indexed Agents & Fleet</div>
+            <div className="metric-label">Indexed Agents &amp; Fleet</div>
             <div className="metric-value">
               {stats ? stats.totalAgents.toLocaleString("en-US") : "—"}
             </div>
             <div className="metric-sub">
-              {stats ? `${stats.totalFleetAgents} registered fleet agents` : "API unavailable"}
+              {stats ? `${pluralize(stats.totalFleetAgents, "registered fleet agent")}` : "API unavailable"}
             </div>
           </div>
 
@@ -105,7 +107,7 @@ export default async function HomePage() {
               {stats ? stats.totalReportsSold.toLocaleString("en-US") : "—"}
             </div>
             <div className="metric-sub">
-              {stats ? `${stats.uniquePayers} unique Agent ID payers` : "API unavailable"}
+              {stats ? `${pluralize(stats.uniquePayers, "unique Agent ID payer")}` : "API unavailable"}
             </div>
           </div>
 
@@ -115,7 +117,7 @@ export default async function HomePage() {
               {stats ? formatUsd(stats.totalPaymentVolumeUsd) : "—"}
             </div>
             <div className="metric-sub">
-              {stats ? `${stats.totalReportsIssued} signed reports issued` : "API unavailable"}
+              {stats ? `${pluralize(stats.totalReportsIssued, "signed report")} issued` : "API unavailable"}
             </div>
           </div>
         </div>
@@ -125,7 +127,7 @@ export default async function HomePage() {
         <div className="card-header">
           <div>
             <h2 className="card-title">Rated Agents Snapshot</h2>
-            <p style={{ margin: "4px 0 0", fontSize: "0.82rem", color: "var(--ink-muted)" }}>
+            <p style={{ margin: "4px 0 0", fontSize: "0.84rem", color: "var(--ink-secondary)" }}>
               Every score is backed by Binance Agent ID ownership, confidence rating, freshness,
               and explicit reason codes.
             </p>
@@ -189,11 +191,24 @@ export default async function HomePage() {
                       </td>
                       <td>
                         <div className="row-gap" style={{ gap: "4px" }}>
-                          {item.reasonCodes.slice(0, 2).map((code) => (
-                            <span key={code} className="pill">
-                              {code}
-                            </span>
-                          ))}
+                          {sortReasonCodesBySeverity(item.reasonCodes)
+                            .slice(0, 2)
+                            .map((code) => {
+                              const severity = classifyReasonCode(code);
+                              const pillVariant =
+                                severity === "hardstop"
+                                  ? " pill-red"
+                                  : severity === "warning"
+                                    ? " pill-amber"
+                                    : severity === "positive"
+                                      ? " pill-green"
+                                      : "";
+                              return (
+                                <span key={code} className={`pill${pillVariant}`}>
+                                  {code}
+                                </span>
+                              );
+                            })}
                         </div>
                       </td>
                     </tr>
@@ -206,41 +221,35 @@ export default async function HomePage() {
       </section>
 
       <section className="grid-3" aria-label="Core bureau pillars">
-        <div className="card">
-          <div className="page-eyebrow">01 · SYBIL-RESISTANT ROOT</div>
-          <h3 style={{ margin: "4px 0 8px", fontSize: "1.05rem" }}>
-            Non-Transferable Agent ID + Fleet
-          </h3>
-          <p style={{ margin: 0, fontSize: "0.86rem", color: "var(--ink-secondary)" }}>
+        <article className="deck-card">
+          <span className="highlight-tag">01 · Sybil-Resistant Root</span>
+          <h3 className="deck-card-title">Non-Transferable Agent ID</h3>
+          <p className="deck-card-body">
             Anchored to the soulbound Binance Agent ID on BSC. One human principal can register
             multiple fleet agents in <code className="mono">StandingRegistry</code> without losing
             accountability.
           </p>
-        </div>
+        </article>
 
-        <div className="card">
-          <div className="page-eyebrow">02 · DETERMINISTIC FORMULA</div>
-          <h3 style={{ margin: "4px 0 8px", fontSize: "1.05rem" }}>
-            Transparent 300–850 Scoring & Hard Stops
-          </h3>
-          <p style={{ margin: 0, fontSize: "0.86rem", color: "var(--ink-secondary)" }}>
+        <article className="deck-card">
+          <span className="highlight-tag">02 · Deterministic Formula</span>
+          <h3 className="deck-card-title">Transparent 300–850 Scoring</h3>
+          <p className="deck-card-body">
             No black-box ML. Identity (25%), Authority (25%), Conduct (30%), and Payment (20%)
             with explicit Sybil heuristics, freshness penalties, and hard stops that enforce a $0
             limit on active disputes or slashes.
           </p>
-        </div>
+        </article>
 
-        <div className="card">
-          <div className="page-eyebrow">03 · PORTABLE CRYPTOGRAPHIC PROOF</div>
-          <h3 style={{ margin: "4px 0 8px", fontSize: "1.05rem" }}>
-            Ed25519 Signed & x402 Paid Reports
-          </h3>
-          <p style={{ margin: 0, fontSize: "0.86rem", color: "var(--ink-secondary)" }}>
+        <article className="deck-card">
+          <span className="highlight-tag">03 · Portable Proof</span>
+          <h3 className="deck-card-title">Ed25519 Signed &amp; x402 Paid</h3>
+          <p className="deck-card-body">
             Reports serialize via RFC 8785 JCS, hash with SHA-256, carry Ed25519 signatures
             verifiable offline in any browser, and unlock only after verified on-chain BSC USDT
             settlement.
           </p>
-        </div>
+        </article>
       </section>
     </div>
   );

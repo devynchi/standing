@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import {
   createPublicClient,
+  decodeEventLog,
   getAddress,
   http,
   keccak256,
@@ -28,18 +29,22 @@ import {
   REASON_CODE_DESCRIPTIONS,
   REPORT_TTL_SECONDS,
   STANDING_EIP712_DOMAIN,
+  STANDING_REGISTRY_ABI,
   STANDING_REPORT_VERSION,
   StandingError,
   TxHashSchema,
   ZERO_ADDRESS,
   assertPrecondition,
+  buildCanonicalScoringEvidence,
   buildLinkAgentTypedData,
+  bytes32ToReportHash,
   canonicalizeJson,
   computeAgentKey,
   computeLinkAgentTypedDataHash,
   computeProfileHash,
   daysBetweenIso,
   evaluateStandingScore,
+  extractAuthorityAuditSignals,
   generateApiKey,
   generateId,
   generateNonce,
@@ -78,6 +83,7 @@ import {
   type StorageAdapter,
   type Subscores,
   type SybilPaymentSample,
+  type TxHash,
   type UnsignedReportV1,
   type WalletStats,
   type WatchEntry,
@@ -88,6 +94,7 @@ import {
   type AuthenticatedPrincipal,
 } from "./auth.js";
 import type { ApiConfig } from "./config.js";
+import { ClaimHandoffStore } from "./handoff.js";
 import {
   buildX402Challenge,
   type PaymentVerifier,
@@ -480,17 +487,17 @@ export interface DashboardResponse {
 
 export type PaidReportOutcome =
   | {
-      status: "payment_required";
-      reportId: string;
-      challenge: X402Challenge;
-    }
+    status: "payment_required";
+    reportId: string;
+    challenge: X402Challenge;
+  }
   | {
-      status: "paid";
-      report: ReportV1;
-      payment: PaymentRecord;
-      purchase: ReportPurchaseRecord;
-      confirmations: number;
-    };
+    status: "paid";
+    report: ReportV1;
+    payment: PaymentRecord;
+    purchase: ReportPurchaseRecord;
+    confirmations: number;
+  };
 
 function parseJsonSafe(raw: string): Record<string, unknown> {
   try {
@@ -566,6 +573,7 @@ export class StandingService {
   public readonly paymentVerifier: PaymentVerifier;
   public readonly agentIdVerifier: AgentIdVerifier;
   public readonly config: ApiConfig;
+  public readonly claimHandoffs: ClaimHandoffStore;
 
   public constructor(params: {
     storage: StorageAdapter;
@@ -579,6 +587,7 @@ export class StandingService {
     this.paymentVerifier = params.paymentVerifier;
     this.agentIdVerifier = params.agentIdVerifier;
     this.config = params.config;
+    this.claimHandoffs = new ClaimHandoffStore();
   }
 
   public isDemoMode(): boolean {
@@ -597,10 +606,79 @@ export class StandingService {
   }
 
   public getStatsProof(nowIso?: string): StatsProof & { demoMode: boolean } {
-    const proof = this.storage.getStatsProof(nowIso);
+    const demoMode = this.isDemoMode();
+    const proof = this.storage.getStatsProof(nowIso, MAX_LIST_LIMIT, {
+      excludeDemo: !demoMode,
+    });
     return {
       ...proof,
-      demoMode: this.isDemoMode(),
+      demoMode,
+    };
+  }
+
+  public async getVerifiedStatsProof(
+    nowIso?: string
+  ): Promise<StatsProof & { demoMode: boolean }> {
+    const demoMode = this.isDemoMode();
+    const raw = this.storage.getStatsProof(nowIso, MAX_LIST_LIMIT, {
+      excludeDemo: !demoMode,
+    });
+    if (demoMode) {
+      return { ...raw, demoMode: true };
+    }
+
+    const uniqueAddresses = new Set<EthereumAddress>();
+    for (let i = 0; i < raw.proofs.length; i += 1) {
+      const entry = raw.proofs[i];
+      if (entry !== undefined) {
+        uniqueAddresses.add(entry.address);
+      }
+    }
+
+    const verifiedHolders = new Set<string>();
+    const boundedAddresses = Array.from(uniqueAddresses).slice(0, MAX_LIST_LIMIT);
+    for (let i = 0; i < boundedAddresses.length; i += 1) {
+      const addr = boundedAddresses[i];
+      if (addr === undefined) {
+        continue;
+      }
+      try {
+        const ownership = await this.agentIdVerifier.verifyOwnership(addr);
+        if (ownership.verified) {
+          verifiedHolders.add(addr.toLowerCase());
+        }
+      } catch {
+      }
+    }
+
+    const verifiedProofs = raw.proofs.filter((entry) =>
+      verifiedHolders.has(entry.address.toLowerCase())
+    );
+    const claimants = new Set<string>();
+    const payers = new Set<string>();
+    const registrants = new Set<string>();
+    const checkers = new Set<string>();
+    for (let i = 0; i < verifiedProofs.length; i += 1) {
+      const p = verifiedProofs[i];
+      if (p === undefined) {
+        continue;
+      }
+      const lower = p.address.toLowerCase();
+      if (p.interactionType === "claim") claimants.add(lower);
+      else if (p.interactionType === "report_purchase") payers.add(lower);
+      else if (p.interactionType === "register_agent") registrants.add(lower);
+      else if (p.interactionType === "report_check") checkers.add(lower);
+    }
+
+    return {
+      ...raw,
+      uniqueAgentIdHolders: verifiedHolders.size,
+      uniqueClaimants: claimants.size,
+      uniquePayers: payers.size,
+      uniqueRegistrants: registrants.size,
+      uniqueCheckers: checkers.size,
+      proofs: verifiedProofs,
+      demoMode: false,
     };
   }
 
@@ -737,15 +815,19 @@ export class StandingService {
     };
   }
 
-  private getLatestAuthorityAuditSignals(agentId: string): {
-    mandatePublished: boolean;
-    mandateSignatureValid: boolean;
-    mandateHash?: Bytes32;
-    mandateTitle?: string;
-    mandatePublishedAt?: string;
-    scopedExecutorDelegation: boolean;
-    revokedExecutorCleanly: boolean;
-  } {
+    private getLatestAuthorityAuditSignals(
+      agentId: string,
+      principalAddress: string
+    ): {
+      mandatePublished: boolean;
+      mandateSignatureValid: boolean;
+      mandateHash?: Bytes32;
+      mandateTitle?: string;
+      mandatePublishedAt?: string;
+      scopedExecutorDelegation: boolean;
+      revokedExecutorCleanly: boolean;
+    } {
+    const normalizedPrincipal = principalAddress.toLowerCase();
     const logs = this.storage.listAuditLogs(MAX_LIST_LIMIT);
     let mandatePublished = false;
     let mandateSignatureValid = false;
@@ -788,21 +870,31 @@ export class StandingService {
         continue;
       }
       const profile = parseJsonSafe(fleet.profileJson);
-      if (typeof profile["executorAddress"] === "string") {
-        scopedExecutorDelegation = true;
+        const rawExecutor = profile["executorAddress"];
+        if (typeof rawExecutor === "string") {
+          const parsedExecutor = EthereumAddressSchema.safeParse(rawExecutor);
+          if (parsedExecutor.success) {
+            const normalizedExecutor = parsedExecutor.data.toLowerCase();
+            if (
+              normalizedExecutor !== ZERO_ADDRESS &&
+              normalizedExecutor !== normalizedPrincipal
+            ) {
+              scopedExecutorDelegation = true;
+            }
+          }
+        }
       }
-    }
 
-    return {
-      mandatePublished,
-      mandateSignatureValid,
-      ...(mandateHash !== undefined ? { mandateHash } : {}),
-      ...(mandateTitle !== undefined ? { mandateTitle } : {}),
-      ...(mandatePublishedAt !== undefined ? { mandatePublishedAt } : {}),
-      scopedExecutorDelegation,
-      revokedExecutorCleanly,
-    };
-  }
+      return {
+        mandatePublished,
+        mandateSignatureValid,
+        ...(mandateHash !== undefined ? { mandateHash } : {}),
+        ...(mandateTitle !== undefined ? { mandateTitle } : {}),
+        ...(mandatePublishedAt !== undefined ? { mandatePublishedAt } : {}),
+        scopedExecutorDelegation,
+        revokedExecutorCleanly,
+      };
+    }
 
   private buildScoringInput(
     agent: AgentRecord,
@@ -818,274 +910,121 @@ export class StandingService {
     conductEvents: ConductEventRecord[];
     fleetAgents: FleetAgentRecord[];
   } {
-    const nowIso = new Date(nowMs).toISOString();
-    const walletStats = this.storage.getWalletStats(agent.address);
-    const linkedRecords = this.storage.listAgentAddresses(agent.agentId);
-    const nonPrimaryLinked = linkedRecords
-      .filter((r) => !r.isPrimary && r.address.toLowerCase() !== agent.address.toLowerCase())
-      .map((r) => r.address);
+    const bundle = buildCanonicalScoringEvidence({
+      storage: this.storage,
+      agent,
+      agentIdVerified: ownership.verified && ownership.agentId === agent.agentId,
+      multipleAgentIds: ownership.multipleAgentIds,
+      nowMs,
+    });
+    return {
+      input: bundle.input,
+      evidence: bundle.evidence,
+      lastIndexedBlock: bundle.lastIndexedBlock,
+      lastIndexedAt: bundle.lastIndexedAt,
+      walletStats: bundle.walletStats,
+      linkedAddresses: bundle.linkedAddresses,
+      conductEvents: bundle.conductEvents,
+      fleetAgents: bundle.fleetAgents,
+    };
+  }
 
-    const agentIdAgeDays = daysBetweenIso(agent.createdAt, nowIso);
-    const walletAgeDays =
-      walletStats?.firstTxAt !== null && walletStats?.firstTxAt !== undefined
-        ? daysBetweenIso(walletStats.firstTxAt, nowIso)
-        : agentIdAgeDays;
-
-    const authoritySignals = this.getLatestAuthorityAuditSignals(agent.agentId);
-
-    const conductEvents = this.storage.listConductEventsByAgentId(
-      agent.agentId,
-      MAX_STORED_EVENTS_READ
-    );
-    let completedInteractions = 0;
-    let disputesOpened = 0;
-    let disputesResolved = 0;
-    let confirmedSlashes90d = 0;
-    let refunds90d = 0;
-    let failures90d = 0;
-    let latestAdverseMs = -1;
-    let earliestCleanMs = Date.parse(agent.createdAt);
-
-    for (let i = 0; i < conductEvents.length; i += 1) {
-      const ev = conductEvents[i];
-      if (ev === undefined) {
-        continue;
-      }
-      const evMs = Date.parse(ev.occurredAt);
-      const within90d = Number.isFinite(evMs) && nowMs - evMs <= NINETY_DAYS_MS;
-      const meta = parseJsonSafe(ev.metadataJson);
-      const weight =
-        typeof meta["count"] === "number" &&
-        Number.isInteger(meta["count"]) &&
-        meta["count"] >= 1 &&
-        meta["count"] <= 1000
-          ? meta["count"]
-          : 1;
-
-      if (ev.type === "interaction") {
-        completedInteractions += weight;
-        if (Number.isFinite(evMs) && evMs < earliestCleanMs) {
-          earliestCleanMs = evMs;
-        }
-      } else if (ev.type === "dispute_opened") {
-        disputesOpened += weight;
-        if (Number.isFinite(evMs) && evMs > latestAdverseMs) {
-          latestAdverseMs = evMs;
-        }
-      } else if (ev.type === "dispute_resolved") {
-        disputesResolved += weight;
-      } else if (ev.type === "slash") {
-        if (within90d) {
-          confirmedSlashes90d += weight;
-        }
-        if (Number.isFinite(evMs) && evMs > latestAdverseMs) {
-          latestAdverseMs = evMs;
-        }
-      } else if (ev.type === "refund") {
-        if (within90d) {
-          refunds90d += weight;
-        }
-        if (Number.isFinite(evMs) && evMs > latestAdverseMs) {
-          latestAdverseMs = evMs;
-        }
-      } else if (ev.type === "failure") {
-        if (within90d) {
-          failures90d += weight;
-        }
-        if (Number.isFinite(evMs) && evMs > latestAdverseMs) {
-          latestAdverseMs = evMs;
-        }
-      }
-    }
-
-    const activeDisputes = Math.max(0, disputesOpened - disputesResolved);
-    const cleanAnchorMs = latestAdverseMs >= 0 ? latestAdverseMs : earliestCleanMs;
-    const cleanDays =
-      activeDisputes > 0
-        ? 0
-        : Math.max(0, (nowMs - cleanAnchorMs) / DAY_MS);
-
-    const byAddress = this.storage.listPaymentsByAddress(
-      agent.address,
-      MAX_STORED_EVENTS_READ
-    );
-    const byAgent = this.storage.listPaymentsByAgentId(
-      agent.agentId,
-      MAX_STORED_EVENTS_READ
-    );
-    const paymentMap = new Map<string, PaymentRecord>();
-    for (let i = 0; i < byAddress.length; i += 1) {
-      const p = byAddress[i];
-      if (p !== undefined) {
-        paymentMap.set(p.txHash, p);
-      }
-    }
-    for (let i = 0; i < byAgent.length; i += 1) {
-      const p = byAgent[i];
-      if (p !== undefined) {
-        paymentMap.set(p.txHash, p);
-      }
-    }
-
-    const payments = Array.from(paymentMap.values());
-    const paymentSamples: SybilPaymentSample[] = [];
-    for (let i = 0; i < payments.length; i += 1) {
-      const p = payments[i];
-      if (p === undefined) {
-        continue;
-      }
-      const tsSec = Math.max(0, Math.floor(Date.parse(p.timestamp) / 1000));
-      let amountUsd = 0;
-      try {
-        amountUsd = Number(BigInt(p.amount)) / 1_000_000;
-      } catch {
-        amountUsd = 0;
-      }
-      paymentSamples.push({
-        fromAddress: p.fromAddress,
-        toAddress: p.toAddress,
-        amountUsd: Number.isFinite(amountUsd) ? Math.max(0, amountUsd) : 0,
-        timestampSec: tsSec,
-        failed: p.source.endsWith(":failed"),
+  public async verifyAndRecordReportCheck(
+    reportId: string,
+    rawInput: unknown,
+    nowMs: number = Date.now()
+  ): Promise<{ recorded: boolean; txHash: TxHash; agentKey: Bytes32; checkerAddress: EthereumAddress }> {
+    const CheckSchema = z.object({
+      txHash: TxHashSchema,
+      agentKey: Bytes32Schema,
+    });
+    const parsed = CheckSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new StandingError("INVALID_INPUT", "Invalid report check payload", {
+        issues: parsed.error.issues,
       });
     }
 
-    const perfSnap = this.storage.getLatestPerformanceSnapshot(agent.agentId);
-    let performance = {
-      verified: false,
-      annualizedReturnPct: 0,
-      maxDrawdownPct: 0,
-      profitableMonths: 0,
-    };
-    if (perfSnap !== null && perfSnap.verified) {
-      const windowDays = Math.max(
-        1,
-        daysBetweenIso(perfSnap.windowStart, perfSnap.windowEnd)
+    const report = this.storage.getReportById(reportId);
+    if (report === null) {
+      throw new StandingError("NOT_FOUND", "Report not found", { reportId });
+    }
+    if (this.config.standingRegistryAddress === null) {
+      throw new StandingError(
+        "INVALID_INPUT",
+        "STANDING_REGISTRY_ADDRESS must be configured to verify on-chain report checks"
       );
-      const baseCapital = Math.max(100, perfSnap.volumeUsd * 0.1);
-      const rawReturnPct = (perfSnap.pnlUsd / baseCapital) * (365 / windowDays) * 100;
-      const profitableMonths =
-        perfSnap.pnlUsd > 0 ? Math.min(12, Math.max(1, Math.floor(windowDays / 30))) : 0;
-      performance = {
-        verified: true,
-        annualizedReturnPct: Math.max(-100, Math.min(500, rawReturnPct)),
-        maxDrawdownPct: Math.min(100, perfSnap.maxDrawdownBps / 100),
-        profitableMonths,
-      };
     }
 
-    const sanctionsHit = this.storage.getSanction(agent.address) !== null;
-    const indexerCheckpoint = this.storage.getIndexerCheckpoint("bsc_main");
-    const lastIndexedBlock = Math.max(
-      agent.firstSeenBlock,
-      indexerCheckpoint?.lastBlock ?? 0
-    );
+    const publicClient = createPublicClient({
+      chain: bsc,
+      transport: http(this.config.bscRpcUrl),
+    });
+    const receipt = await publicClient.getTransactionReceipt({
+      hash: parsed.data.txHash,
+    });
+    if (receipt.status !== "success") {
+      throw new StandingError("INVALID_INPUT", "recordCheck transaction reverted on BSC");
+    }
 
-    const candidateTimestamps = [
-      walletStats?.updatedAt,
-      indexerCheckpoint?.lastAt,
-      agent.updatedAt,
-    ].filter((value): value is string => value !== undefined && value !== null);
-    let lastIndexedAt = agent.updatedAt;
-    for (let i = 0; i < candidateTimestamps.length; i += 1) {
-      const candidate = candidateTimestamps[i];
-      if (
-        candidate !== undefined &&
-        Date.parse(candidate) > Date.parse(lastIndexedAt)
-      ) {
-        lastIndexedAt = candidate;
+    const expectedRegistry = this.config.standingRegistryAddress.toLowerCase();
+    let matchedAccount: EthereumAddress | null = null;
+    let matchedLogIndex = 0;
+
+    for (let i = 0; i < receipt.logs.length; i += 1) {
+      const log = receipt.logs[i];
+      if (log === undefined || log.address.toLowerCase() !== expectedRegistry) {
+        continue;
       }
-    }
-
-    const fleetAgents = this.storage.listFleetAgentsByAgentId(agent.agentId);
-    const evidence: EvidenceItem[] = [
-      {
-        type: "agent_id",
-        ref: `bsc:${BINANCE_AGENT_ID_CONTRACT}:${agent.agentId}`,
-        observedAt: lastIndexedAt,
-      },
-    ];
-    for (let i = 0; i < Math.min(fleetAgents.length, 4); i += 1) {
-      const fleet = fleetAgents[i];
-      if (fleet !== undefined && fleet.registerTxHash !== null) {
-        evidence.push({
-          type: "fleet_registration",
-          ref: `bsc:${fleet.registerTxHash}`,
-          observedAt: fleet.registeredAt,
+      try {
+        const decoded = decodeEventLog({
+          abi: STANDING_REGISTRY_ABI,
+          data: log.data,
+          topics: log.topics,
         });
-      }
-    }
-    for (let i = 0; i < Math.min(payments.length, 8); i += 1) {
-      const p = payments[i];
-      if (p !== undefined) {
-        evidence.push({
-          type: "payment",
-          ref: `bsc:${p.txHash}`,
-          observedAt: p.timestamp,
-        });
-      }
-    }
-    for (let i = 0; i < Math.min(conductEvents.length, 8); i += 1) {
-      const ev = conductEvents[i];
-      if (ev !== undefined && ev.sourceRef.length > 0) {
-        evidence.push({
-          type: `conduct:${ev.type}`,
-          ref: ev.sourceRef,
-          observedAt: ev.occurredAt,
-        });
+        if (decoded.eventName === "ReportChecked") {
+          const args = decoded.args as {
+            account: string;
+            agentKey: string;
+            reportHash: string;
+          };
+          const normalizedHash = bytes32ToReportHash(args.reportHash as Bytes32);
+          if (
+            args.agentKey.toLowerCase() === parsed.data.agentKey.toLowerCase() &&
+            normalizedHash === report.reportHash
+          ) {
+            matchedAccount = args.account.toLowerCase() as EthereumAddress;
+            matchedLogIndex = Number(log.logIndex ?? 0);
+            break;
+          }
+        }
+      } catch {
       }
     }
 
-    const input: ScoringEvidenceInput = {
-      subjectAddress: agent.address,
-      linkedAddresses: nonPrimaryLinked,
-      identity: {
-        agentIdVerified: ownership.verified,
-        agentIdAgeDays,
-        walletAgeDays,
-        linkedAddresses: nonPrimaryLinked.length,
-        multipleAgentIds: ownership.multipleAgentIds,
-      },
-      authority: {
-        approvalDataAvailable: walletStats !== null,
-        unlimitedApprovals: walletStats?.unlimitedApprovals ?? 0,
-        unknownSpenderApprovals: walletStats?.unknownSpenderApprovals ?? 0,
-        mandatePublished: authoritySignals.mandatePublished,
-        mandateSignatureValid: authoritySignals.mandateSignatureValid,
-        scopedExecutorDelegation: authoritySignals.scopedExecutorDelegation,
-        revokedExecutorCleanly: authoritySignals.revokedExecutorCleanly,
-      },
-      conduct: {
-        completedInteractions,
-        activeDisputes,
-        confirmedSlashes90d,
-        refunds90d,
-        failures90d,
-        cleanDays,
-      },
-      payment: {
-        volumeUsd: 0,
-        paymentCount: 0,
-        uniqueCounterparties: 0,
-        lastPaymentAt: null,
-        failureRate: 0,
-      },
-      paymentSamples,
-      performance,
-      sanctionsHit,
-      lastIndexedAt,
-      evaluatedAt: nowIso,
-    };
+    if (matchedAccount === null) {
+      throw new StandingError(
+        "INVALID_INPUT",
+        "Transaction receipt does not contain matching ReportChecked event"
+      );
+    }
+
+    this.storage.insertReportCheck({
+      id: generateId("chk"),
+      agentKey: parsed.data.agentKey,
+      reportHash: report.reportHash,
+      checkerAddress: matchedAccount,
+      txHash: parsed.data.txHash,
+      logIndex: matchedLogIndex,
+      blockNumber: Number(receipt.blockNumber),
+      checkedAt: new Date(nowMs).toISOString(),
+    });
 
     return {
-      input,
-      evidence,
-      lastIndexedBlock,
-      lastIndexedAt,
-      walletStats,
-      linkedAddresses: linkedRecords,
-      conductEvents,
-      fleetAgents,
+      recorded: true,
+      txHash: parsed.data.txHash,
+      agentKey: parsed.data.agentKey,
+      checkerAddress: matchedAccount,
     };
   }
 
@@ -1182,8 +1121,52 @@ export class StandingService {
     identifier: string,
     nowMs: number = Date.now()
   ): Promise<FreeScoreSummary> {
-    const report = await this.evaluateAndIssueReport(identifier, { nowMs });
-    return toFreeScoreSummary(report);
+    const agent = this.resolveAgent(identifier);
+    if (agent === null) {
+      throw new StandingError("NOT_FOUND", "Agent not found", { identifier });
+    }
+    const existing = this.storage.getLatestReportByAgentId(agent.agentId);
+    if (existing !== null) {
+      const issuedMs = Date.parse(existing.issuedAt);
+      const expiresMs = Date.parse(existing.expiresAt);
+      if (
+        Number.isFinite(issuedMs) &&
+        Number.isFinite(expiresMs) &&
+        nowMs - issuedMs < REPORT_CACHE_MS &&
+        nowMs < expiresMs
+      ) {
+        return toFreeScoreSummary(existing);
+      }
+    }
+
+    const ownership = await this.agentIdVerifier.verifyOwnership(
+      agent.address,
+      agent.agentId
+    );
+    if (!ownership.verified || ownership.agentId !== agent.agentId) {
+      throw new StandingError(
+        "NO_VERIFIED_AGENT_ID",
+        "Verified Binance Agent ID is required to issue a credit report",
+        { agentId: agent.agentId, address: agent.address },
+        400
+      );
+    }
+
+    const built = this.buildScoringInput(agent, ownership, nowMs);
+    const evaluation = evaluateStandingScore(built.input);
+    const agentName = extractAgentNameFromAgent(agent, existing, built.fleetAgents);
+    return {
+      agentId: agent.agentId,
+      address: agent.address,
+      ...(agentName !== undefined ? { agentName } : {}),
+      score: evaluation.score,
+      grade: evaluation.grade,
+      confidence: evaluation.confidence,
+      exposureLimit: evaluation.exposureLimit,
+      reasonCodes: evaluation.reasonCodes,
+      updatedAt: new Date(nowMs).toISOString(),
+      reportUrl: `/v1/agents/${agent.agentId}/report`,
+    };
   }
 
   public async getAgentProfile(
@@ -1245,7 +1228,8 @@ export class StandingService {
     const paymentChallenge = buildX402Challenge(
       resource,
       this.config.reportPriceUsdtUnits,
-      this.config.treasuryAddress
+      this.config.treasuryAddress,
+      report.reportId
     );
 
     return {
@@ -1281,13 +1265,15 @@ export class StandingService {
     const report = await this.evaluateAndIssueReport(params.identifier, { nowMs });
 
     if (params.paymentHeader === null || params.paymentHeader.trim().length === 0) {
+      const boundResource = `${this.config.publicBaseUrl}/v1/reports/${report.reportId}`;
       return {
         status: "payment_required",
         reportId: report.reportId,
         challenge: buildX402Challenge(
-          params.resourceUrl,
+          boundResource,
           this.config.reportPriceUsdtUnits,
-          this.config.treasuryAddress
+          this.config.treasuryAddress,
+          report.reportId
         ),
       };
     }
@@ -1324,13 +1310,15 @@ export class StandingService {
     }
 
     if (params.paymentHeader === null || params.paymentHeader.trim().length === 0) {
+      const boundResource = `${this.config.publicBaseUrl}/v1/reports/${report.reportId}`;
       return {
         status: "payment_required",
         reportId: report.reportId,
         challenge: buildX402Challenge(
-          params.resourceUrl,
+          boundResource,
           this.config.reportPriceUsdtUnits,
-          this.config.treasuryAddress
+          this.config.treasuryAddress,
+          report.reportId
         ),
       };
     }
@@ -1538,6 +1526,19 @@ export class StandingService {
       nowMs
     );
 
+    if (input.handoffId !== undefined) {
+      this.claimHandoffs.complete(
+        input.handoffId,
+        {
+          agentId: input.agentId,
+          address: input.address,
+          sessionToken: session.token,
+          sessionExpiresAt: session.expiresAt,
+        },
+        nowMs
+      );
+    }
+
     this.storage.insertAuditLog({
       id: generateId("aud"),
       actor: input.address,
@@ -1569,11 +1570,11 @@ export class StandingService {
     };
   }
 
-  public registerFleetAgent(
+  public async registerFleetAgent(
     principal: AuthenticatedPrincipal,
     rawInput: unknown,
     nowMs: number = Date.now()
-  ): {
+  ): Promise<{
     fleetAgent: FleetAgentRecord;
     onchainCall: {
       contract: EthereumAddress | null;
@@ -1584,7 +1585,8 @@ export class StandingService {
         profileHash: Bytes32;
       };
     };
-  } {
+    summary?: FreeScoreSummary;
+  }> {
     const parsed = RegisterFleetRequestSchema.safeParse(rawInput);
     if (!parsed.success) {
       throw new StandingError("INVALID_INPUT", "Invalid fleet agent registration", {
@@ -1622,6 +1624,79 @@ export class StandingService {
       );
     }
 
+    let verifiedTxHash: TxHash | null = existing?.registerTxHash ?? null;
+    let verifiedStatus: FleetAgentRecord["status"] =
+      existing?.status === "active" && existing.registerTxHash !== null
+        ? "active"
+        : "pending";
+
+    if (input.registerTxHash !== undefined) {
+      if (this.config.standingRegistryAddress !== null) {
+        const publicClient = createPublicClient({
+          chain: bsc,
+          transport: http(this.config.bscRpcUrl),
+        });
+        const receipt = await publicClient.getTransactionReceipt({
+          hash: input.registerTxHash,
+        });
+        if (receipt.status !== "success") {
+          throw new StandingError(
+            "INVALID_INPUT",
+            "registerAgent transaction reverted on BSC"
+          );
+        }
+        const expectedRegistry = this.config.standingRegistryAddress.toLowerCase();
+        let matched = false;
+        for (let i = 0; i < receipt.logs.length; i += 1) {
+          const log = receipt.logs[i];
+          if (log === undefined || log.address.toLowerCase() !== expectedRegistry) {
+            continue;
+          }
+          try {
+            const decoded = decodeEventLog({
+              abi: STANDING_REGISTRY_ABI,
+              data: log.data,
+              topics: log.topics,
+            });
+            if (decoded.eventName === "AgentRegistered") {
+              const args = decoded.args as {
+                principal: string;
+                agentId: bigint;
+                agentKey: string;
+                profileHash: string;
+              };
+              if (
+                args.principal.toLowerCase() === principal.address.toLowerCase() &&
+                args.agentId.toString() === principal.agentId &&
+                args.agentKey.toLowerCase() === agentKey.toLowerCase() &&
+                args.profileHash.toLowerCase() === profileHash.toLowerCase()
+              ) {
+                matched = true;
+                break;
+              }
+            }
+          } catch {
+          }
+        }
+        if (!matched) {
+          throw new StandingError(
+            "INVALID_INPUT",
+            "Transaction receipt does not contain matching AgentRegistered event"
+          );
+        }
+        verifiedTxHash = input.registerTxHash;
+        verifiedStatus = "active";
+      } else if (this.isDemoMode()) {
+        verifiedTxHash = input.registerTxHash;
+        verifiedStatus = "active";
+      } else {
+        throw new StandingError(
+          "INVALID_INPUT",
+          "STANDING_REGISTRY_ADDRESS must be configured to verify on-chain registerTxHash"
+        );
+      }
+    }
+
     const nowIso = new Date(nowMs).toISOString();
     const fleetAgent: FleetAgentRecord = {
       agentKey,
@@ -1632,10 +1707,10 @@ export class StandingService {
       description: profilePayload.description,
       profileJson,
       profileHash,
-      registerTxHash: input.registerTxHash ?? existing?.registerTxHash ?? null,
+      registerTxHash: verifiedTxHash,
       registeredAt: existing?.registeredAt ?? nowIso,
       updatedAt: nowIso,
-      status: "active",
+      status: verifiedStatus,
     };
 
     this.storage.upsertFleetAgent(fleetAgent);
@@ -1653,6 +1728,16 @@ export class StandingService {
       createdAt: nowIso,
     });
 
+    let summary: FreeScoreSummary | undefined;
+    try {
+      const refreshed = await this.evaluateAndIssueReport(principal.agentId, {
+        forceRefresh: true,
+        nowMs,
+      });
+      summary = toFreeScoreSummary(refreshed);
+    } catch {
+    }
+
     return {
       fleetAgent,
       onchainCall: {
@@ -1664,6 +1749,7 @@ export class StandingService {
           profileHash,
         },
       },
+      ...(summary !== undefined ? { summary } : {}),
     };
   }
 
@@ -1794,7 +1880,10 @@ export class StandingService {
     const fleetAgents = this.storage.listFleetAgentsByAgentId(agent.agentId);
     const watchlist = this.listWatchlist(principal.address);
     const claims = this.storage.listClaimsByAgentId(agent.agentId);
-    const authority = this.getLatestAuthorityAuditSignals(agent.agentId);
+    const authority = this.getLatestAuthorityAuditSignals(
+      agent.agentId,
+      agent.address.toLowerCase()
+    );
     const payments = this.storage.listPaymentsByAgentId(agent.agentId, 25);
 
     const checklist: ChecklistItem[] = [

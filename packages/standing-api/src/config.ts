@@ -1,4 +1,5 @@
 import { createHash, createPrivateKey, randomBytes } from "node:crypto";
+import { isAbsolute, resolve } from "node:path";
 import { z } from "zod";
 import {
   EthereumAddressSchema,
@@ -52,6 +53,8 @@ const RawEnvSchema = z.object({
     .regex(/^\d+$/)
     .default(REPORT_PRICE_USDT_UNITS),
   DEMO_MODE: BooleanEnvSchema,
+  TRUST_PROXY: BooleanEnvSchema,
+  CLAIM_DAILY_LIMIT: z.coerce.number().int().min(1).max(100).default(1),
 });
 
 export interface ApiConfig {
@@ -69,6 +72,8 @@ export interface ApiConfig {
   sessionSecret: string;
   reportPriceUsdtUnits: string;
   demoMode: boolean;
+  trustProxy: boolean;
+  claimDailyLimit: number;
   ephemeralSessionSecret: boolean;
   ephemeralSigningKey: boolean;
 }
@@ -86,6 +91,21 @@ function parseCorsOrigins(raw: string): string[] {
 
 function normalizePem(raw: string): string {
   return raw.includes("\\n") ? raw.replace(/\\n/g, "\n") : raw;
+}
+
+function resolveDbPath(
+  rawPath: string,
+  env: Record<string, string | undefined>
+): string {
+  if (rawPath === ":memory:" || isAbsolute(rawPath)) {
+    return rawPath;
+  }
+  const initCwd = env["INIT_CWD"];
+  const baseDir =
+    initCwd !== undefined && initCwd.trim().length > 0
+      ? initCwd.trim()
+      : process.cwd();
+  return resolve(baseDir, rawPath);
 }
 
 export function loadApiConfig(
@@ -136,11 +156,21 @@ export function loadApiConfig(
   }
   const treasuryAddress = parsed.TREASURY_ADDRESS ?? DEFAULT_DEV_TREASURY;
 
+  if (parsed.NODE_ENV === "production" && parsed.DEMO_MODE) {
+    throw new StandingError(
+      "INTERNAL_ERROR",
+      "DEMO_MODE cannot be enabled in production"
+    );
+  }
+
+  const claimDailyLimit =
+    parsed.NODE_ENV === "production" ? 1 : parsed.CLAIM_DAILY_LIMIT;
+
   return {
     nodeEnv: parsed.NODE_ENV,
     port: parsed.PORT,
     host: parsed.HOST,
-    dbPath: parsed.STANDING_DB_PATH,
+    dbPath: resolveDbPath(parsed.STANDING_DB_PATH, env),
     publicBaseUrl,
     corsOrigins,
     treasuryAddress,
@@ -154,6 +184,8 @@ export function loadApiConfig(
     sessionSecret,
     reportPriceUsdtUnits: parsed.REPORT_PRICE_USDT_UNITS,
     demoMode: parsed.DEMO_MODE,
+    trustProxy: parsed.TRUST_PROXY,
+    claimDailyLimit,
     ephemeralSessionSecret,
     ephemeralSigningKey,
   };

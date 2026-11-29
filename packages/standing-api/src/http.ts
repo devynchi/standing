@@ -4,6 +4,7 @@ import {
   type Server,
   type ServerResponse,
 } from "node:http";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import {
   StandingError,
   toStandingErrorResponse,
@@ -17,6 +18,7 @@ import {
   type AuthenticatedPrincipal,
 } from "./auth.js";
 import { BADGE_CACHE_CONTROL, renderStandingBadgeSvg } from "./badge.js";
+import { createStandingMcpServer } from "./mcp.js";
 import type { StandingService } from "./service.js";
 
 const MAX_BODY_BYTES = 65_536;
@@ -78,9 +80,12 @@ function applySecurityHeaders(
       );
       res.setHeader(
         "Access-Control-Allow-Headers",
-        "Content-Type, Authorization, X-API-Key, X-PAYMENT, b402-receipt"
+        "Content-Type, Accept, Authorization, X-API-Key, X-PAYMENT, b402-receipt, Mcp-Session-Id, X-Standing-Handoff-Secret"
       );
-      res.setHeader("Access-Control-Expose-Headers", "X-Standing-Demo");
+      res.setHeader(
+        "Access-Control-Expose-Headers",
+        "X-Standing-Demo, Mcp-Session-Id"
+      );
       res.setHeader("Vary", "Origin");
     }
   }
@@ -219,8 +224,12 @@ export function createStandingHttpServer(
   service: StandingService,
   options: StandingHttpServerOptions = {}
 ): Server {
-  const limiters = options.rateLimiters ?? createDefaultRateLimiters();
-  const trustProxy = options.trustProxy ?? false;
+  const limiters =
+    options.rateLimiters ??
+    createDefaultRateLimiters({
+      claimDailyLimit: service.config.claimDailyLimit,
+    });
+  const trustProxy = options.trustProxy ?? service.config.trustProxy;
 
   return createServer((req, res) => {
     void handleRequest(req, res, service, limiters, trustProxy);
@@ -302,6 +311,47 @@ async function handleRequest(
       return;
     }
 
+    if (pathname === "/mcp") {
+      if (method !== "POST") {
+        res.setHeader("Allow", "POST, OPTIONS");
+        sendJson(res, 405, {
+          error: {
+            code: "METHOD_NOT_ALLOWED",
+            message: "Method not allowed; use POST /mcp",
+          },
+        });
+        return;
+      }
+
+      const parsedBody = await readJsonBody(req);
+      const mcpServer = createStandingMcpServer(service);
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: undefined,
+        enableJsonResponse: true,
+      });
+
+      let closed = false;
+      const cleanup = () => {
+        if (closed) {
+          return;
+        }
+        closed = true;
+        void transport.close();
+        void mcpServer.close();
+      };
+      res.once("close", cleanup);
+
+      try {
+        await mcpServer.connect(transport);
+        await transport.handleRequest(req, res, parsedBody);
+      } finally {
+        if (res.writableEnded) {
+          cleanup();
+        }
+      }
+      return;
+    }
+
     if (method === "GET" && pathname === "/.well-known/standing-keys.json") {
       sendJson(res, 200, service.getWellKnownKeys());
       return;
@@ -313,7 +363,7 @@ async function handleRequest(
     }
 
     if (method === "GET" && pathname === "/v1/stats") {
-      sendJson(res, 200, service.getStatsProof());
+      sendJson(res, 200, await service.getVerifiedStatsProof());
       return;
     }
 
@@ -377,6 +427,14 @@ async function handleRequest(
       return;
     }
 
+    const reportCheckMatch = /^\/v1\/reports\/([^/]+)\/check$/.exec(pathname);
+    if (method === "POST" && reportCheckMatch !== null && reportCheckMatch[1] !== undefined) {
+      const reportId = decodePathSegment(reportCheckMatch[1]);
+      const body = await readJsonBody(req);
+      sendJson(res, 201, await service.verifyAndRecordReportCheck(reportId, body));
+      return;
+    }
+
     const reportVerifyMatch = /^\/v1\/reports\/([^/]+)\/verify$/.exec(pathname);
     if (method === "POST" && reportVerifyMatch !== null && reportVerifyMatch[1] !== undefined) {
       const reportId = decodePathSegment(reportVerifyMatch[1]);
@@ -404,6 +462,39 @@ async function handleRequest(
         return;
       }
       sendJson(res, 200, outcome.report);
+      return;
+    }
+
+    if (method === "POST" && pathname === "/v1/claim/handoff") {
+      const created = service.claimHandoffs.create();
+      sendJson(res, 201, created);
+      return;
+    }
+
+    const claimHandoffMatch = /^\/v1\/claim\/handoff\/([^/]+)$/.exec(pathname);
+    if (
+      method === "GET" &&
+      claimHandoffMatch !== null &&
+      claimHandoffMatch[1] !== undefined
+    ) {
+      const handoffId = decodePathSegment(claimHandoffMatch[1]);
+      const pollSecret = getHeader(req, "x-standing-handoff-secret");
+      const polled = service.claimHandoffs.poll(handoffId, pollSecret);
+      if (polled.status === "completed") {
+        const cookieHeader = buildSessionCookieHeader(
+          polled.sessionToken,
+          isRequestHttps(req, service.config.publicBaseUrl)
+        );
+        res.setHeader("Set-Cookie", cookieHeader);
+        sendJson(res, 200, {
+          status: "completed",
+          agentId: polled.agentId,
+          address: polled.address,
+          sessionExpiresAt: polled.sessionExpiresAt,
+        });
+        return;
+      }
+      sendJson(res, 200, polled);
       return;
     }
 
@@ -454,7 +545,7 @@ async function handleRequest(
     if (method === "POST" && pathname === "/v1/fleet/register") {
       const principal = requireAuth(req, service);
       const body = await readJsonBody(req);
-      const result = service.registerFleetAgent(principal, body);
+      const result = await service.registerFleetAgent(principal, body);
       sendJson(res, 201, result);
       return;
     }
