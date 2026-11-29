@@ -1,0 +1,44 @@
+app = "standing-bsc-api"
+primary_region = "ams"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  NODE_ENV = "production"
+  HOST = "0.0.0.0"
+  PORT = "4000"
+  TRUST_PROXY = "true"
+  DEMO_MODE = "false"
+  CLAIM_DAILY_LIMIT = "1"
+  STANDING_DB_PATH = "/data/standing.db"
+  BSC_RPC_URL = "https://bsc-rpc.publicnode.com"
+  STANDING_REGISTRY_ADDRESS = "0xDaf643ba3FdEaf9A2981B5cF93B6F910fA371249"
+  REGISTRY_START_BLOCK = "136465651"
+  TREASURY_ADDRESS = "0x3824AC82BD4E1af1dbadA78DD458A6BDff897023"
+  STANDING_SIGNING_KID = "standing-2026-11"
+  REPORT_PRICE_USDT_UNITS = "250000"
+  PUBLIC_BASE_URL = "https://standing-bsc-api.fly.dev"
+
+[[mounts]]
+  source = "standing_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 4000
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    grace_period = "15s"
+    interval = "30s"
+    method = "GET"
+    timeout = "5s"
+    path = "/health"
+
+[[vm]]
+  memory = "512mb"
+  cpu_kind = "shared"
+  cpus = 1
