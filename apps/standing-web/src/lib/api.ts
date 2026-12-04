@@ -193,6 +193,14 @@ function buildHeaders(options?: {
   }
   if (options?.apiKey && options.apiKey.trim().length > 0) {
     headers["Authorization"] = `Bearer ${options.apiKey.trim()}`;
+  } else if (typeof window !== "undefined") {
+    try {
+      const sessionToken = window.sessionStorage.getItem("standing_session_token");
+      if (sessionToken && sessionToken.trim().length > 0) {
+        headers["Authorization"] = `Bearer ${sessionToken.trim()}`;
+      }
+    } catch {
+    }
   }
   if (options?.paymentProof) {
     headers["X-PAYMENT"] =
@@ -640,6 +648,7 @@ export type ClaimHandoffPollResponse =
       agentId: string;
       address: `0x${string}`;
       sessionExpiresAt: string;
+      sessionToken?: string;
     };
 
 export async function createClaimHandoff(): Promise<
@@ -655,12 +664,27 @@ export async function pollClaimHandoff(
   pollSecret: string
 ): Promise<ApiResult<ClaimHandoffPollResponse>> {
   const encoded = encodeURIComponent(handoffId);
-  return requestJson<ClaimHandoffPollResponse>(`/v1/claim/handoff/${encoded}`, {
-    method: "GET",
-    extraHeaders: {
-      "X-Standing-Handoff-Secret": pollSecret,
-    },
-  });
+  const res = await requestJson<ClaimHandoffPollResponse>(
+    `/v1/claim/handoff/${encoded}`,
+    {
+      method: "GET",
+      extraHeaders: {
+        "X-Standing-Handoff-Secret": pollSecret,
+      },
+    }
+  );
+  if (
+    res.ok &&
+    res.data?.status === "completed" &&
+    typeof res.data.sessionToken === "string" &&
+    typeof window !== "undefined"
+  ) {
+    try {
+      window.sessionStorage.setItem("standing_session_token", res.data.sessionToken);
+    } catch {
+    }
+  }
+  return res;
 }
 
 export async function requestClaimNonce(

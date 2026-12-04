@@ -214,8 +214,24 @@ export default function DashboardPage() {
     if (saved) {
       setApiKey(saved);
     }
-    void loadDashboard(saved);
-  }, [loadDashboard]);
+    void (async () => {
+      setLoading(true);
+      setError(null);
+      setUnauthenticated(false);
+      const res = await getDashboard(saved || null);
+      setLoading(false);
+      if (!res.ok || !res.data) {
+        setDashboard(null);
+        if (res.status === 401) {
+          setUnauthenticated(true);
+        } else {
+          setError(res.error?.message ?? "Unable to load owner dashboard.");
+        }
+        return;
+      }
+      setDashboard(res.data);
+    })();
+  }, []);
 
   async function copyToClipboard(id: string, value: string) {
     try {

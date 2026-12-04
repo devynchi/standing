@@ -491,6 +491,7 @@ async function handleRequest(
           agentId: polled.agentId,
           address: polled.address,
           sessionExpiresAt: polled.sessionExpiresAt,
+          sessionToken: polled.sessionToken,
         });
         return;
       }
