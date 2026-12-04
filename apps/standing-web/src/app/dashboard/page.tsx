@@ -5,6 +5,7 @@ import Link from "next/link";
 import { encodeFunctionData, getAddress, keccak256, toBytes } from "viem";
 import {
   BSC_CHAIN_ID,
+  PRIMARY_AGENT_SALT,
   STANDING_EIP712_DOMAIN,
   STANDING_REGISTRY_ABI,
   canonicalizeJson,
@@ -28,19 +29,10 @@ import {
   bscScanTxUrl,
   extractExecutorAddress,
   formatUtcTimestamp,
+  truncateAgentId,
   truncateHex,
 } from "@/lib/format";
-import {
-  connectInjectedWallet,
-  disconnectWallet,
-  getWalletSnapshot,
-  requestAccounts,
-  sendTransaction,
-  signTypedDataV4,
-  subscribeWalletState,
-  walletKindLabel,
-  type WalletSnapshot,
-} from "@/lib/wallet";
+import { AgentIdDisplay } from "@/components/AgentIdDisplay";
 
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 const TX_HASH_RE = /^0x[0-9a-fA-F]{64}$/;
@@ -163,7 +155,6 @@ function buildAgentRegisterPrompt(params: {
 export default function DashboardPage() {
   const apiBaseUrl = getApiBaseUrl();
 
-  const [wallet, setWallet] = useState<WalletSnapshot>(() => getWalletSnapshot());
   const [apiKey, setApiKey] = useState("");
   const [dashboard, setDashboard] = useState<DashboardResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -192,15 +183,7 @@ export default function DashboardPage() {
   const [mandateSignature, setMandateSignature] = useState("");
   const [mandateMessage, setMandateMessage] = useState<string | null>(null);
   const [mandateError, setMandateError] = useState<string | null>(null);
-  const [mandateWalletMismatch, setMandateWalletMismatch] = useState(false);
   const [mandateSubmitting, setMandateSubmitting] = useState(false);
-
-  useEffect(() => {
-    setWallet(getWalletSnapshot());
-    return subscribeWalletState((next) => {
-      setWallet(next);
-    });
-  }, []);
 
   const loadDashboard = useCallback(async (keyOverride?: string) => {
     setLoading(true);
@@ -248,7 +231,6 @@ export default function DashboardPage() {
 
   function clearPreparedMandate() {
     setPreparedMandate(null);
-    setMandateWalletMismatch(false);
   }
 
   function buildPinnedMandate(): PreparedMandate | null {
@@ -343,27 +325,10 @@ export default function DashboardPage() {
   function handlePrepareMandate() {
     setMandateError(null);
     setMandateMessage(null);
-    setMandateWalletMismatch(false);
     const pinned = buildPinnedMandate();
     if (pinned) {
       setPreparedMandate(pinned);
     }
-  }
-
-  async function handleConnectInjected() {
-    setMandateError(null);
-    setMandateWalletMismatch(false);
-    try {
-      await connectInjectedWallet();
-    } catch (err) {
-      setMandateError(err instanceof Error ? err.message : "Wallet connection failed.");
-    }
-  }
-
-  async function handleDisconnectWallet() {
-    setMandateError(null);
-    setMandateWalletMismatch(false);
-    await disconnectWallet();
   }
 
   async function handleSaveKeyAndReload(e: FormEvent) {
@@ -509,92 +474,11 @@ export default function DashboardPage() {
     await confirmPreparedFleetWithTxHash(trimmed.toLowerCase() as `0x${string}`);
   }
 
-  async function handleBroadcastFleetWithWallet() {
-    if (!dashboard || !preparedFleet) return;
-    setFleetError(null);
-    setFleetMessage(null);
-    setFleetSubmitting(true);
-    try {
-      const account = await requestAccounts();
-      if (account.toLowerCase() !== dashboard.address.toLowerCase()) {
-        throw new Error(
-          `Connected wallet (${truncateHex(account)}) does not match your Agent ID principal (${truncateHex(dashboard.address)}).`
-        );
-      }
-      const txHash = await sendTransaction({
-        from: account,
-        to: preparedFleet.registryAddress as `0x${string}`,
-        data: preparedFleet.calldata,
-      });
-      setFleetTxHashInput(txHash);
-      setFleetSubmitting(false);
-      await confirmPreparedFleetWithTxHash(txHash);
-    } catch (err) {
-      setFleetSubmitting(false);
-      setFleetError(
-        err instanceof Error ? err.message : "On-chain registerAgent broadcast failed."
-      );
-    }
-  }
-
-  async function handleSignAndPublishMandate() {
-    if (!dashboard) return;
-    setMandateError(null);
-    setMandateMessage(null);
-    setMandateWalletMismatch(false);
-
-    const pinned = preparedMandate ?? buildPinnedMandate();
-    if (!pinned) return;
-    setPreparedMandate(pinned);
-
-    setMandateSubmitting(true);
-    try {
-      const signer = await requestAccounts();
-      if (signer.toLowerCase() !== dashboard.address.toLowerCase()) {
-        setMandateWalletMismatch(true);
-        throw new Error(
-          `Connected wallet (${truncateHex(signer)}) does not match your Agent ID principal (${truncateHex(dashboard.address)}).`
-        );
-      }
-
-      const sig = await signTypedDataV4(signer, pinned.typedDataJson);
-      setMandateSignature(sig);
-
-      const res = await publishMandate(
-        {
-          title: pinned.title,
-          maxPerJobUsd: pinned.maxPerJobUsd,
-          maxMonthlyUsd: pinned.maxMonthlyUsd,
-          allowedActions: pinned.allowedActions,
-          ...(pinned.executorAddress !== undefined
-            ? { executorAddress: pinned.executorAddress }
-            : {}),
-          expiresAt: pinned.expiresAt,
-          signature: sig,
-        },
-        apiKey || null
-      );
-
-      if (!res.ok) {
-        setMandateError(res.error?.message ?? "Failed to publish signed mandate.");
-      } else {
-        setMandateMessage("EIP-712 mandate verified and published. Authority subscore updated.");
-        setPreparedMandate(null);
-        await loadDashboard();
-      }
-    } catch (err) {
-      setMandateError(err instanceof Error ? err.message : "Mandate signing failed.");
-    } finally {
-      setMandateSubmitting(false);
-    }
-  }
-
   async function handlePublishMandate(e: FormEvent) {
     e.preventDefault();
     if (!dashboard) return;
     setMandateError(null);
     setMandateMessage(null);
-    setMandateWalletMismatch(false);
 
     if (!preparedMandate) {
       setMandateError(
@@ -727,7 +611,7 @@ export default function DashboardPage() {
                     <div className="kv-label">Principal Agent ID</div>
                     <div className="kv-value">
                       <Link href={`/agents/${encodeURIComponent(dashboard.agentId)}`}>
-                        #{dashboard.agentId} ({dashboard.agentName ?? truncateHex(dashboard.address)})
+                        <AgentIdDisplay agentId={dashboard.agentId} /> ({dashboard.agentName ?? truncateHex(dashboard.address)})
                       </Link>
                     </div>
                   </div>
@@ -763,70 +647,104 @@ export default function DashboardPage() {
 
           <div className="grid-2">
             <section className="card stack-md" aria-label="Fleet management">
-              <div className="card-header" style={{ marginBottom: 0 }}>
-                <h2 className="card-title">Fleet Agents ({dashboard.fleetAgents.length})</h2>
-                <span className="pill">StandingRegistry</span>
-              </div>
+              {(() => {
+                const primaryReg = dashboard.fleetAgents.find(
+                  (f) => f.salt.toLowerCase() === PRIMARY_AGENT_SALT
+                );
+                const workerFleet = dashboard.fleetAgents.filter(
+                  (f) => f.salt.toLowerCase() !== PRIMARY_AGENT_SALT
+                );
+                return (
+                  <>
+                    <div className="card-header" style={{ marginBottom: 0 }}>
+                      <h2 className="card-title">Fleet Agents ({workerFleet.length})</h2>
+                      <span className="pill">StandingRegistry</span>
+                    </div>
 
-              {dashboard.fleetAgents.length > 0 && (
-                <div className="table-wrap">
-                  <table className="data-table">
-                    <thead>
-                      <tr>
-                        <th>Name</th>
-                        <th>Agent Key</th>
-                        <th>Executor</th>
-                        <th>Status</th>
-                        <th>Tx</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {dashboard.fleetAgents.map((f) => {
-                        const executorAddr = extractExecutorAddress(f.profileJson);
-                        return (
-                          <tr key={f.agentKey}>
-                            <td>{f.name}</td>
-                            <td className="mono" style={{ fontSize: "0.76rem" }}>
-                              {truncateHex(f.agentKey, 8, 6)}
-                            </td>
-                            <td className="mono" style={{ fontSize: "0.76rem", whiteSpace: "nowrap" }}>
-                              {executorAddr ? (
-                                <a
-                                  href={bscScanAddressUrl(executorAddr)}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  className="nowrap-link"
-                                >
-                                  {truncateHex(executorAddr, 6, 4)} ↗
-                                </a>
-                              ) : (
-                                "—"
-                              )}
-                            </td>
-                            <td>
-                              <span className="pill pill-green">{f.status}</span>
-                            </td>
-                            <td className="mono" style={{ fontSize: "0.76rem", whiteSpace: "nowrap" }}>
-                              {f.registerTxHash ? (
-                                <a
-                                  href={bscScanTxUrl(f.registerTxHash)}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  className="nowrap-link"
-                                >
-                                  {truncateHex(f.registerTxHash, 6, 4)} ↗
-                                </a>
-                              ) : (
-                                "—"
-                              )}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              )}
+                    {primaryReg && (
+                      <div className="panel-inset row-between" style={{ padding: "10px 12px" }}>
+                        <div className="stack-xs">
+                          <span className="pill pill-green">Primary On-Chain Identity</span>
+                          <span className="mono" style={{ fontSize: "0.75rem", color: "var(--ink-secondary)" }}>
+                            key: {truncateHex(primaryReg.agentKey, 8, 6)}
+                          </span>
+                        </div>
+                        {primaryReg.registerTxHash && (
+                          <a
+                            href={bscScanTxUrl(primaryReg.registerTxHash)}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="mono nowrap-link"
+                            style={{ fontSize: "0.76rem" }}
+                          >
+                            {truncateHex(primaryReg.registerTxHash, 6, 4)} ↗
+                          </a>
+                        )}
+                      </div>
+                    )}
+
+                    {workerFleet.length > 0 && (
+                      <div className="table-wrap">
+                        <table className="data-table">
+                          <thead>
+                            <tr>
+                              <th>Name</th>
+                              <th>Agent Key</th>
+                              <th>Executor</th>
+                              <th>Status</th>
+                              <th>Tx</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {workerFleet.map((f) => {
+                              const executorAddr = extractExecutorAddress(f.profileJson);
+                              return (
+                                <tr key={f.agentKey}>
+                                  <td>{f.name}</td>
+                                  <td className="mono" style={{ fontSize: "0.76rem" }}>
+                                    {truncateHex(f.agentKey, 8, 6)}
+                                  </td>
+                                  <td className="mono" style={{ fontSize: "0.76rem", whiteSpace: "nowrap" }}>
+                                    {executorAddr ? (
+                                      <a
+                                        href={bscScanAddressUrl(executorAddr)}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                        className="nowrap-link"
+                                      >
+                                        {truncateHex(executorAddr, 6, 4)} ↗
+                                      </a>
+                                    ) : (
+                                      "—"
+                                    )}
+                                  </td>
+                                  <td>
+                                    <span className="pill pill-green">{f.status}</span>
+                                  </td>
+                                  <td className="mono" style={{ fontSize: "0.76rem", whiteSpace: "nowrap" }}>
+                                    {f.registerTxHash ? (
+                                      <a
+                                        href={bscScanTxUrl(f.registerTxHash)}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                        className="nowrap-link"
+                                      >
+                                        {truncateHex(f.registerTxHash, 6, 4)} ↗
+                                      </a>
+                                    ) : (
+                                      "—"
+                                    )}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
 
               <form onSubmit={handleAddFleet} className="stack-sm">
                 <div>
@@ -955,17 +873,6 @@ export default function DashboardPage() {
                       </button>
                     </div>
                   </form>
-
-                  <div className="row-gap">
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={handleBroadcastFleetWithWallet}
-                      disabled={fleetSubmitting}
-                    >
-                      {fleetSubmitting ? "Broadcasting..." : "Or Broadcast & Confirm with Browser Wallet"}
-                    </button>
-                  </div>
                 </div>
               )}
             </section>
@@ -1184,67 +1091,9 @@ export default function DashboardPage() {
                   )}
                 </div>
 
-                <details className="collapsible-box">
-                  <summary className="collapsible-summary">
-                    <span>External / Local Dev Wallet (MetaMask / Anvil)</span>
-                    <span className="pill">Dev fallback</span>
-                  </summary>
-                  <div className="stack-sm" style={{ marginTop: "10px" }}>
-                    <div className="row-between">
-                      {wallet.status === "connected" && wallet.address ? (
-                        <div className="row-gap" style={{ gap: "8px" }}>
-                          <span className="pill pill-green">
-                            {walletKindLabel(wallet.kind)} · {truncateHex(wallet.address)}
-                          </span>
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            onClick={handleDisconnectWallet}
-                          >
-                            Disconnect
-                          </button>
-                        </div>
-                      ) : (
-                        <div className="row-gap">
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            onClick={handleConnectInjected}
-                            disabled={wallet.status === "connecting"}
-                          >
-                            Connect Local Dev Wallet
-                          </button>
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="row-gap">
-                      <button
-                        type="button"
-                        className="btn btn-primary btn-sm"
-                        onClick={handleSignAndPublishMandate}
-                        disabled={mandateSubmitting}
-                      >
-                        {mandateSubmitting ? "Signing..." : "Sign & Publish with Dev Wallet"}
-                      </button>
-                    </div>
-                  </div>
-                </details>
-
                 {mandateError && (
                   <div className="banner-danger" role="alert">
                     {mandateError}
-                  </div>
-                )}
-
-                {mandateWalletMismatch && (
-                  <div className="disclaimer-box stack-sm" role="note">
-                    <div>
-                      <strong>Connected your main Binance MPC wallet?</strong> Binance binds Agent
-                      IDs to your isolated <strong>Agentic Wallet</strong> (Keyless Wallet), not
-                      your main MPC wallet. Use <strong>Prepare EIP-712 Mandate</strong> above and
-                      sign with your <code className="mono">baw</code> agent instead.
-                    </div>
                   </div>
                 )}
 
@@ -1288,7 +1137,7 @@ export default function DashboardPage() {
                         <tr key={w.id}>
                           <td className="mono">
                             <Link href={`/agents/${encodeURIComponent(w.agentId)}`}>
-                              {w.agentName ? `${w.agentName} (#${w.agentId})` : `Agent #${w.agentId}`}
+                              {w.agentName ? `${w.agentName} (#${truncateAgentId(w.agentId)})` : `Agent #${truncateAgentId(w.agentId)}`}
                             </Link>
                           </td>
                           <td>

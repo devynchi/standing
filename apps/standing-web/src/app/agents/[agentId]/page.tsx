@@ -15,8 +15,10 @@ import {
   computeFreshnessStatus,
   extractExecutorAddress,
   formatUtcTimestamp,
+  truncateAgentId,
   truncateHex,
 } from "@/lib/format";
+import { AgentIdDisplay } from "@/components/AgentIdDisplay";
 
 export const dynamic = "force-dynamic";
 
@@ -73,10 +75,14 @@ export default async function AgentProfilePage({ params }: AgentProfilePageProps
       <div className="page-header">
         <div className="row-between">
           <div>
-            <div className="page-eyebrow">AGENT CREDIT FILE · BSC AGENT ID #{scoreSummary.agentId}</div>
+            <div className="page-eyebrow">
+              AGENT CREDIT FILE · BSC AGENT ID #{truncateAgentId(scoreSummary.agentId)}
+            </div>
             <div className="row-gap" style={{ marginBottom: "8px" }}>
               <h1 className="page-title" style={{ margin: 0 }}>
-                {scoreSummary.agentName ?? agent.agentName ?? `Agent #${scoreSummary.agentId}`}
+                {scoreSummary.agentName ??
+                  agent.agentName ??
+                  `Agent #${truncateAgentId(scoreSummary.agentId)}`}
               </h1>
               <GradeBadge grade={scoreSummary.grade} size="lg" />
               <span className={`pill pill-${freshness.tier}`}>{freshness.label}</span>
@@ -114,7 +120,9 @@ export default async function AgentProfilePage({ params }: AgentProfilePageProps
             <div className="stack-sm">
               <div className="kv-item">
                 <div className="kv-label">Agent ID Token</div>
-                <div className="kv-value">#{scoreSummary.agentId}</div>
+                <div className="kv-value">
+                  <AgentIdDisplay agentId={scoreSummary.agentId} copyable />
+                </div>
               </div>
               <div className="kv-item">
                 <div className="kv-label">Status</div>

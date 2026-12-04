@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import {
   createPublicClient,
   decodeEventLog,
+  encodeFunctionData,
   getAddress,
   http,
   keccak256,
@@ -26,6 +27,7 @@ import {
   GradeSchema,
   HexSignatureSchema,
   MAX_LIST_LIMIT,
+  PRIMARY_AGENT_SALT,
   REASON_CODE_DESCRIPTIONS,
   REPORT_TTL_SECONDS,
   STANDING_EIP712_DOMAIN,
@@ -37,6 +39,7 @@ import {
   assertPrecondition,
   buildCanonicalScoringEvidence,
   buildLinkAgentTypedData,
+  buildPrimaryProfilePayload,
   bytes32ToReportHash,
   canonicalizeJson,
   computeAgentKey,
@@ -1489,6 +1492,40 @@ export class StandingService {
       })
     );
 
+    let onchainRegister: ClaimNonceResponse["onchainRegister"];
+    if (this.config.standingRegistryAddress !== null && !this.isDemoMode()) {
+      const primaryName = extractAgentNameFromTokenUri(ownership.tokenUri);
+      const primaryProfile = buildPrimaryProfilePayload(
+        ownership.agentId,
+        primaryName
+      );
+      const profileHash = computeProfileHash(primaryProfile);
+      const agentKey = computeAgentKey(
+        ownership.agentId,
+        address,
+        PRIMARY_AGENT_SALT
+      );
+      const alreadyRegistered = await this.isPrimaryRegisteredOnchain(
+        agentKey,
+        address
+      );
+      const calldata = encodeFunctionData({
+        abi: STANDING_REGISTRY_ABI,
+        functionName: "registerAgent",
+        args: [BigInt(ownership.agentId), PRIMARY_AGENT_SALT, profileHash],
+      }).toLowerCase() as `0x${string}`;
+      onchainRegister = {
+        required: !alreadyRegistered,
+        alreadyRegistered,
+        contract: this.config.standingRegistryAddress,
+        functionName: "registerAgent",
+        agentKey,
+        salt: PRIMARY_AGENT_SALT,
+        profileHash,
+        calldata,
+      };
+    }
+
     return {
       address,
       agentId: ownership.agentId,
@@ -1496,7 +1533,104 @@ export class StandingService {
       issuedAt: issuedAtSec,
       expiresAt: expiresAtSec,
       typedData,
+      ...(onchainRegister !== undefined ? { onchainRegister } : {}),
     };
+  }
+
+  private async isPrimaryRegisteredOnchain(
+    agentKey: Bytes32,
+    expectedPrincipal: EthereumAddress
+  ): Promise<boolean> {
+    const existing = this.storage.getFleetAgentByKey(agentKey);
+    if (
+      existing !== null &&
+      existing.status === "active" &&
+      existing.registerTxHash !== null &&
+      existing.principal.toLowerCase() === expectedPrincipal.toLowerCase()
+    ) {
+      return true;
+    }
+    if (this.config.standingRegistryAddress === null) {
+      return false;
+    }
+    try {
+      const publicClient = createPublicClient({
+        chain: bsc,
+        transport: http(this.config.bscRpcUrl),
+      });
+      const onchainPrincipal = (await publicClient.readContract({
+        address: this.config.standingRegistryAddress,
+        abi: STANDING_REGISTRY_ABI,
+        functionName: "principalOf",
+        args: [agentKey],
+      })) as string;
+      return (
+        onchainPrincipal.toLowerCase() === expectedPrincipal.toLowerCase() &&
+        onchainPrincipal.toLowerCase() !== ZERO_ADDRESS
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  private async verifyAgentRegisteredReceipt(params: {
+    txHash: TxHash;
+    principal: EthereumAddress;
+    agentId: string;
+    agentKey: Bytes32;
+    profileHash: Bytes32;
+  }): Promise<void> {
+    if (this.config.standingRegistryAddress === null) {
+      return;
+    }
+    const publicClient = createPublicClient({
+      chain: bsc,
+      transport: http(this.config.bscRpcUrl),
+    });
+    const receipt = await publicClient.getTransactionReceipt({
+      hash: params.txHash,
+    });
+    if (receipt.status !== "success") {
+      throw new StandingError(
+        "INVALID_INPUT",
+        "registerAgent transaction reverted on BSC"
+      );
+    }
+    const expectedRegistry = this.config.standingRegistryAddress.toLowerCase();
+    for (let i = 0; i < receipt.logs.length; i += 1) {
+      const log = receipt.logs[i];
+      if (log === undefined || log.address.toLowerCase() !== expectedRegistry) {
+        continue;
+      }
+      try {
+        const decoded = decodeEventLog({
+          abi: STANDING_REGISTRY_ABI,
+          data: log.data,
+          topics: log.topics,
+        });
+        if (decoded.eventName === "AgentRegistered") {
+          const args = decoded.args as {
+            principal: string;
+            agentId: bigint;
+            agentKey: string;
+            profileHash: string;
+          };
+          if (
+            args.principal.toLowerCase() === params.principal.toLowerCase() &&
+            args.agentId.toString() === params.agentId &&
+            args.agentKey.toLowerCase() === params.agentKey.toLowerCase() &&
+            args.profileHash.toLowerCase() === params.profileHash.toLowerCase()
+          ) {
+            return;
+          }
+        }
+      } catch {
+      }
+    }
+    throw new StandingError(
+      "INVALID_INPUT",
+      "Transaction did not emit a matching AgentRegistered event on StandingRegistry"
+    );
   }
 
   public async verifyClaim(
@@ -1569,6 +1703,52 @@ export class StandingService {
       expiresAt: input.expiresAt,
     });
 
+    let primaryAgentKey: Bytes32 | undefined;
+    let verifiedPrimaryTxHash: TxHash | null = null;
+    let primaryProfileJson: string | null = null;
+    let primaryProfileHash: Bytes32 | null = null;
+    let primaryProfileName: string | null = null;
+
+    if (this.config.standingRegistryAddress !== null && !this.isDemoMode()) {
+      const primaryName = extractAgentNameFromTokenUri(ownership.tokenUri);
+      const primaryProfile = buildPrimaryProfilePayload(
+        input.agentId,
+        primaryName
+      );
+      primaryProfileName = primaryProfile.name;
+      primaryProfileJson = canonicalizeJson(primaryProfile);
+      primaryProfileHash = computeProfileHash(primaryProfile);
+      primaryAgentKey = computeAgentKey(
+        input.agentId,
+        input.address,
+        PRIMARY_AGENT_SALT
+      );
+      const alreadyRegistered = await this.isPrimaryRegisteredOnchain(
+        primaryAgentKey,
+        input.address
+      );
+      if (!alreadyRegistered) {
+        if (input.registerTxHash === undefined) {
+          throw new StandingError(
+            "INVALID_INPUT",
+            "Initial claim requires on-chain StandingRegistry.registerAgent transaction hash (registerTxHash)"
+          );
+        }
+        await this.verifyAgentRegisteredReceipt({
+          txHash: input.registerTxHash,
+          principal: input.address,
+          agentId: input.agentId,
+          agentKey: primaryAgentKey,
+          profileHash: primaryProfileHash,
+        });
+        verifiedPrimaryTxHash = input.registerTxHash;
+      } else {
+        const existingPrimary = this.storage.getFleetAgentByKey(primaryAgentKey);
+        verifiedPrimaryTxHash =
+          input.registerTxHash ?? existingPrimary?.registerTxHash ?? null;
+      }
+    }
+
     const apiKeyBundle = generateApiKey();
     const existingAgent = this.storage.getAgentByAgentId(input.agentId);
 
@@ -1591,6 +1771,30 @@ export class StandingService {
         keyPrefix: apiKeyBundle.keyPrefix,
       },
     });
+
+    if (
+      primaryAgentKey !== undefined &&
+      primaryProfileJson !== null &&
+      primaryProfileHash !== null &&
+      primaryProfileName !== null
+    ) {
+      const existingPrimary = this.storage.getFleetAgentByKey(primaryAgentKey);
+      this.storage.upsertFleetAgent({
+        agentKey: primaryAgentKey,
+        agentId: input.agentId,
+        principal: input.address,
+        salt: PRIMARY_AGENT_SALT,
+        name: primaryProfileName,
+        description: "Primary Standing Agent ID identity registered on BSC",
+        profileJson: primaryProfileJson,
+        profileHash: primaryProfileHash,
+        registerTxHash:
+          verifiedPrimaryTxHash ?? existingPrimary?.registerTxHash ?? null,
+        registeredAt: existingPrimary?.registeredAt ?? nowIso,
+        updatedAt: nowIso,
+        status: "active",
+      });
+    }
 
     const session = signSessionToken(
       { address: input.address, agentId: input.agentId },
@@ -1636,6 +1840,10 @@ export class StandingService {
         address: input.address,
         apiKey: apiKeyBundle.rawKey,
         sessionExpiresAt: session.expiresAt,
+        ...(primaryAgentKey !== undefined ? { primaryAgentKey } : {}),
+        ...(verifiedPrimaryTxHash !== null
+          ? { registerTxHash: verifiedPrimaryTxHash }
+          : {}),
       },
       sessionToken: session.token,
       claim,

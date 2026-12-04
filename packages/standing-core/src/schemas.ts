@@ -407,6 +407,18 @@ export const ClaimNonceResponseSchema = z.object({
       expiresAt: z.string(),
     }),
   }),
+  onchainRegister: z
+    .object({
+      required: z.boolean(),
+      alreadyRegistered: z.boolean(),
+      contract: EthereumAddressSchema,
+      functionName: z.literal("registerAgent"),
+      agentKey: Bytes32Schema,
+      salt: Bytes32Schema,
+      profileHash: Bytes32Schema,
+      calldata: HexSignatureSchema,
+    })
+    .optional(),
 });
 
 export const ClaimVerifyRequestSchema = z.object({
@@ -417,6 +429,7 @@ export const ClaimVerifyRequestSchema = z.object({
   expiresAt: z.coerce.number().int().positive(),
   signature: HexSignatureSchema,
   handoffId: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  registerTxHash: TxHashSchema.optional(),
 });
 
 export const ClaimVerifyResponseSchema = z.object({
@@ -425,6 +438,8 @@ export const ClaimVerifyResponseSchema = z.object({
   address: EthereumAddressSchema,
   apiKey: z.string().min(16).max(256),
   sessionExpiresAt: IsoTimestampSchema,
+  primaryAgentKey: Bytes32Schema.optional(),
+  registerTxHash: TxHashSchema.nullable().optional(),
 });
 
 export const ClaimRecordSchema = z.object({

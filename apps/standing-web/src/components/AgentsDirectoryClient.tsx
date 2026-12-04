@@ -6,7 +6,14 @@ import { useRouter } from "next/navigation";
 import { GRADES, type Grade } from "@standing/core/browser";
 import type { DirectoryAgentItem } from "@/lib/api";
 import { GradeBadge } from "./GradeBadge";
-import { computeFreshnessStatus, formatUsd, truncateHex } from "@/lib/format";
+import {
+  computeFreshnessStatus,
+  formatUsd,
+  truncateAgentId,
+  truncateHex,
+} from "@/lib/format";
+import { AgentIdDisplay } from "./AgentIdDisplay";
+import { usePreferences } from "./PreferencesProvider";
 
 interface AgentsDirectoryClientProps {
   agents: DirectoryAgentItem[];
@@ -30,6 +37,7 @@ export function AgentsDirectoryClient({
   initialFilters,
 }: AgentsDirectoryClientProps) {
   const router = useRouter();
+  const { t } = usePreferences();
   const [q, setQ] = useState(initialFilters.q);
   const [minScore, setMinScore] = useState(initialFilters.minScore);
   const [grade, setGrade] = useState(initialFilters.grade);
@@ -183,15 +191,15 @@ export function AgentsDirectoryClient({
             <table className="data-table">
               <thead>
                 <tr>
-                  <th>Agent Identity</th>
-                  <th>Score</th>
-                  <th>Grade</th>
-                  <th>Confidence</th>
-                  <th>Per-Job Limit</th>
-                  <th>Monthly Cap</th>
-                  <th>Volume / Age</th>
-                  <th>Freshness</th>
-                  <th>Action</th>
+                  <th>{t("dir.identity")}</th>
+                  <th>{t("dir.score")}</th>
+                  <th>{t("dir.grade")}</th>
+                  <th>{t("dir.confidence")}</th>
+                  <th>{t("dir.perJob")}</th>
+                  <th>{t("dir.monthly")}</th>
+                  <th>{t("dir.volAge")}</th>
+                  <th>{t("dir.freshness")}</th>
+                  <th>{t("dir.action")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -205,10 +213,18 @@ export function AgentsDirectoryClient({
                             href={`/agents/${encodeURIComponent(item.agentId)}`}
                             style={{ fontWeight: 600 }}
                           >
-                            {item.agentName ?? `Agent #${item.agentId}`}
+                            {item.agentName ?? `Agent #${truncateAgentId(item.agentId)}`}
                           </Link>
-                          <span className="mono" style={{ fontSize: "0.75rem", color: "var(--ink-muted)" }}>
-                            #{item.agentId} · {truncateHex(item.address, 6, 4)}
+                          <span
+                            className="mono"
+                            style={{
+                              fontSize: "0.75rem",
+                              color: "var(--ink-muted)",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            <AgentIdDisplay agentId={item.agentId} /> ·{" "}
+                            {truncateHex(item.address, 6, 4)}
                           </span>
                         </div>
                       </td>

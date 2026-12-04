@@ -15,6 +15,7 @@ import {
   bscScanAddressUrl,
   bscScanTxUrl,
   formatUtcTimestamp,
+  truncateAgentId,
   truncateHex,
 } from "@/lib/format";
 
@@ -162,7 +163,7 @@ export function ReportViewClient({
               </div>
               <div className="row-gap" style={{ marginBottom: "6px" }}>
                 <h1 className="page-title" style={{ margin: 0 }}>
-                  {signedReport.subject.agentName ?? `Agent #${signedReport.subject.agentId}`}
+                  {signedReport.subject.agentName ?? `Agent #${truncateAgentId(signedReport.subject.agentId)}`}
                 </h1>
                 <GradeBadge grade={signedReport.grade} size="lg" />
                 <span className="pill pill-green">SIGNED Ed25519</span>
@@ -313,7 +314,7 @@ export function ReportViewClient({
             <div className="page-eyebrow">REPORT PREVIEW · x402 PAYWALL ($0.25 USDT)</div>
             <div className="row-gap" style={{ marginBottom: "6px" }}>
               <h1 className="page-title" style={{ margin: 0 }}>
-                {preview?.agentName ?? `Agent #${preview?.agentId}`}
+                {preview?.agentName ?? `Agent #${truncateAgentId(preview?.agentId ?? "")}`}
               </h1>
               {preview && <GradeBadge grade={preview.grade} size="lg" />}
               <span className="pill pill-amber">PREVIEW · SIGNATURE LOCKED</span>

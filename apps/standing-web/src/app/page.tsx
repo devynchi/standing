@@ -8,8 +8,10 @@ import {
   formatUsd,
   pluralize,
   sortReasonCodesBySeverity,
+  truncateAgentId,
   truncateHex,
 } from "@/lib/format";
+import { AgentIdDisplay } from "@/components/AgentIdDisplay";
 
 export const dynamic = "force-dynamic";
 
@@ -168,10 +170,18 @@ export default async function HomePage() {
                             href={`/agents/${encodeURIComponent(item.agentId)}`}
                             style={{ fontWeight: 600 }}
                           >
-                            {item.agentName ? item.agentName : `Agent #${item.agentId}`}
+                            {item.agentName ? item.agentName : `Agent #${truncateAgentId(item.agentId)}`}
                           </Link>
-                          <span className="mono" style={{ fontSize: "0.75rem", color: "var(--ink-muted)" }}>
-                            ID #{item.agentId} · {truncateHex(item.address, 6, 4)}
+                          <span
+                            className="mono"
+                            style={{
+                              fontSize: "0.75rem",
+                              color: "var(--ink-muted)",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            <AgentIdDisplay agentId={item.agentId} prefix="ID #" /> ·{" "}
+                            {truncateHex(item.address, 6, 4)}
                           </span>
                         </div>
                       </td>

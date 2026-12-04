@@ -6,6 +6,7 @@ import "../design/tokens.css";
 import "./globals.css";
 import { NavBar } from "@/components/NavBar";
 import { FooterDisclaimer } from "@/components/FooterDisclaimer";
+import { PreferencesProvider } from "@/components/PreferencesProvider";
 
 const newsreader = Newsreader({
   subsets: ["latin"],
@@ -35,17 +36,25 @@ export const metadata: Metadata = {
 };
 
 export default function RootLayout({ children }: { children: ReactNode }) {
+  const initThemeScript =
+    "try{var t=localStorage.getItem('standing_theme');if(t==='dark'||t==='light'){document.documentElement.dataset.theme=t;}else if(window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches){document.documentElement.dataset.theme='dark';}var l=localStorage.getItem('standing_lang');if(l==='zh'){document.documentElement.lang='zh-CN';}}catch(e){}";
   return (
     <html
       lang="en"
+      suppressHydrationWarning
       className={`${newsreader.variable} ${inter.variable} ${jetbrainsMono.variable}`}
     >
+      <head>
+        <script dangerouslySetInnerHTML={{ __html: initThemeScript }} />
+      </head>
       <body>
-        <NavBar />
-        <main className="main-shell">
-          <div className="container">{children}</div>
-        </main>
-        <FooterDisclaimer />
+        <PreferencesProvider>
+          <NavBar />
+          <main className="main-shell">
+            <div className="container">{children}</div>
+          </main>
+          <FooterDisclaimer />
+        </PreferencesProvider>
       </body>
     </html>
   );

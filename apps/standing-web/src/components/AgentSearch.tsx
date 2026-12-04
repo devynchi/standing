@@ -2,6 +2,7 @@
 
 import { useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
+import { usePreferences } from "./PreferencesProvider";
 
 interface AgentSearchProps {
   initialQuery?: string;
@@ -11,11 +12,13 @@ interface AgentSearchProps {
 
 export function AgentSearch({
   initialQuery = "",
-  placeholder = "Search Agent ID (1001), name (atlas.ai), or 0x address...",
+  placeholder,
   variant = "default",
 }: AgentSearchProps) {
   const router = useRouter();
+  const { t } = usePreferences();
   const [query, setQuery] = useState(initialQuery);
+  const resolvedPlaceholder = placeholder ?? t("search.placeholder");
 
   function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -49,10 +52,10 @@ export function AgentSearch({
             className="hero-search-input"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder={placeholder}
+            placeholder={resolvedPlaceholder}
           />
           <button type="submit" className="btn btn-primary">
-            Check Standing
+            {t("search.cta")}
           </button>
         </form>
       </div>
@@ -76,10 +79,10 @@ export function AgentSearch({
         style={{ flex: "1 1 280px" }}
         value={query}
         onChange={(e) => setQuery(e.target.value)}
-        placeholder={placeholder}
+        placeholder={resolvedPlaceholder}
       />
       <button type="submit" className="btn btn-primary">
-        Check Standing
+        {t("search.cta")}
       </button>
     </form>
   );

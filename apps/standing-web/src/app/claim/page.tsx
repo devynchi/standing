@@ -20,7 +20,7 @@ import {
   requestClaimNonce,
   submitClaimVerify,
 } from "@/lib/api";
-import { bscScanTxUrl, truncateHex } from "@/lib/format";
+import { bscScanTxUrl, truncateAgentId, truncateHex } from "@/lib/format";
 import {
   connectInjectedWallet,
   disconnectWallet,
@@ -76,10 +76,11 @@ function buildAgentPrompt(apiBaseUrl: string, handoffId: string): string {
   return [
     "Claim my Standing credit profile using my Binance Agentic Wallet (baw) and link it to my open browser session:",
     `1. Read my BSC Agentic Wallet address: baw wallet address --json`,
-    `2. Request a claim nonce and EIP-712 LinkAgent payload: POST ${apiBaseUrl}/v1/claim/nonce with JSON body { "address": "<WALLET_ADDRESS>" }`,
+    `2. Request a claim nonce, EIP-712 LinkAgent payload, and on-chain StandingRegistry.registerAgent descriptor: POST ${apiBaseUrl}/v1/claim/nonce with JSON body { "address": "<WALLET_ADDRESS>" }`,
     `3. Sign the returned EIP-712 LinkAgent typed data using baw sign-message preview followed by baw sign-message execute (Developer Mode must be enabled in Binance App -> Agentic Wallet -> Settings).`,
-    `4. Submit the signature to POST ${apiBaseUrl}/v1/claim/verify with JSON body { "address": "<WALLET_ADDRESS>", "agentId": "<AGENT_ID>", "nonce": "<NONCE>", "issuedAt": <ISSUED_AT>, "expiresAt": <EXPIRES_AT>, "signature": "<SIGNATURE>", "handoffId": "${handoffId}" }.`,
-    `5. Return my Standing profile URL and one-time stk_... API key. My browser will automatically open /dashboard once step 4 succeeds.`,
+    `4. If the nonce response has onchainRegister.required === true (first-time claim), register my primary Agent ID on BSC via StandingRegistry.registerAgent: run baw contract-call preview --chain bsc --to <onchainRegister.contract> --data <onchainRegister.calldata> followed by baw contract-call execute --chain bsc --to <onchainRegister.contract> --data <onchainRegister.calldata> and capture the confirmed txHash. If onchainRegister.required === false (already registered), skip this step.`,
+    `5. Submit the claim to POST ${apiBaseUrl}/v1/claim/verify with JSON body { "address": "<WALLET_ADDRESS>", "agentId": "<AGENT_ID>", "nonce": "<NONCE>", "issuedAt": <ISSUED_AT>, "expiresAt": <EXPIRES_AT>, "signature": "<SIGNATURE>", "handoffId": "${handoffId}", "registerTxHash": "<TX_HASH_IF_STEP_4_RAN>" }.`,
+    `6. Return my Standing profile URL and one-time stk_... API key. My browser will automatically open /dashboard once step 5 succeeds.`,
   ].join("\n");
 }
 
@@ -90,7 +91,15 @@ function buildCliSnippet(apiBaseUrl: string, handoffId: string): string {
     `echo "$NONCE_JSON" | jq '.typedData' > /tmp/standing-link-agent.json`,
     "baw sign-message preview --typed-data /tmp/standing-link-agent.json --chain bsc",
     "SIG=$(baw sign-message execute --typed-data /tmp/standing-link-agent.json --chain bsc --json | jq -r '.signature')",
-    `curl -sS -X POST "${apiBaseUrl}/v1/claim/verify" -H "Content-Type: application/json" -d "$(jq -n --arg a "$WALLET" --arg s "$SIG" --arg h "${handoffId}" --argjson n "$NONCE_JSON" '{address:$a,agentId:$n.typedData.message.agentId,nonce:$n.nonce,issuedAt:($n.typedData.message.issuedAt|tonumber),expiresAt:($n.typedData.message.expiresAt|tonumber),signature:$s,handoffId:$h}')"`,
+    `REG_REQ=$(echo "$NONCE_JSON" | jq -r '.onchainRegister.required // false')`,
+    `REG_TX=""`,
+    `if [ "$REG_REQ" = "true" ]; then`,
+    `  REG_TO=$(echo "$NONCE_JSON" | jq -r '.onchainRegister.contract')`,
+    `  REG_DATA=$(echo "$NONCE_JSON" | jq -r '.onchainRegister.calldata')`,
+    `  baw contract-call preview --chain bsc --to "$REG_TO" --data "$REG_DATA"`,
+    `  REG_TX=$(baw contract-call execute --chain bsc --to "$REG_TO" --data "$REG_DATA" --json | jq -r '.txHash // .hash')`,
+    `fi`,
+    `curl -sS -X POST "${apiBaseUrl}/v1/claim/verify" -H "Content-Type: application/json" -d "$(jq -n --arg a "$WALLET" --arg s "$SIG" --arg h "${handoffId}" --arg tx "$REG_TX" --argjson n "$NONCE_JSON" '{address:$a,agentId:$n.typedData.message.agentId,nonce:$n.nonce,issuedAt:($n.typedData.message.issuedAt|tonumber),expiresAt:($n.typedData.message.expiresAt|tonumber),signature:$s,handoffId:$h} + (if $tx != "" then {registerTxHash:$tx} else {} end)')"`,
   ].join("\n");
 }
 
@@ -593,7 +602,7 @@ export default function ClaimPage() {
         {handoff.status === "completed" && (
           <div className="banner-success row-between" role="status">
             <span>
-              Verified Agent ID <strong className="mono">#{handoff.agentId}</strong> (
+              Verified Agent ID <strong className="mono" title={handoff.agentId}>#{truncateAgentId(handoff.agentId)}</strong> (
               <span className="mono">{truncateHex(handoff.address, 8, 6)}</span>). Redirecting to
               Owner Dashboard...
             </span>
@@ -847,7 +856,7 @@ export default function ClaimPage() {
             <div className="stack-md">
               <div className="banner-success stack-sm">
                 <strong>
-                  Claim Verified — Agent ID #{claimResult.agentId} (
+                  Claim Verified — Agent ID #{truncateAgentId(claimResult.agentId)} (
                   {truncateHex(claimResult.address, 8, 6)})
                 </strong>
                 <div className="row-between">

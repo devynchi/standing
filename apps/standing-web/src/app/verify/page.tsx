@@ -11,7 +11,7 @@ import {
 } from "@standing/core/browser";
 import { getStandingKeys, verifyReportOnline } from "@/lib/api";
 import { GradeBadge } from "@/components/GradeBadge";
-import { formatUtcTimestamp } from "@/lib/format";
+import { formatUtcTimestamp, truncateAgentId } from "@/lib/format";
 
 export default function VerifyPage() {
   const [reportText, setReportText] = useState("");
@@ -319,7 +319,7 @@ export default function VerifyPage() {
                 <div className="kv-label">Report Subject &amp; Score</div>
                 <div className="row-gap" style={{ marginTop: "4px" }}>
                   <span className="mono">
-                    Agent #{parsedPreview.subject?.agentId} · {parsedPreview.score}
+                    Agent #{truncateAgentId(parsedPreview.subject?.agentId ?? "")} · {parsedPreview.score}
                   </span>
                   {parsedPreview.grade && <GradeBadge grade={parsedPreview.grade} size="sm" />}
                 </div>

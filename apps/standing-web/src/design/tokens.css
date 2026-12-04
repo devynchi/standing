@@ -39,6 +39,10 @@
   --badge-label-bg: #141416;
   --badge-label-ink: #ffffff;
   --badge-value-ink: #ffffff;
+  --nav-pill-bg: rgba(255, 255, 255, 0.92);
+  --nav-pill-border: #e4e4e7;
+  --nav-chip-bg: #f4f4f5;
+  --nav-chip-hover: #e4e4e7;
   --font-display: var(--font-newsreader), Georgia, "Times New Roman", serif;
   --font-sans: var(--font-inter), -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --font-mono: var(--font-jetbrains-mono), "SF Mono", Menlo, Consolas, ui-monospace, monospace;
@@ -82,6 +86,57 @@
   --duration-base: 220ms;
   --max-width: 1220px;
   --canvas-dot-size: 18px;
+}
+
+[data-theme="dark"] {
+  --bg-canvas: #0b0b0d;
+  --bg-canvas-dot: #1f1f24;
+  --bg-surface: #131316;
+  --bg-elevated: #18181c;
+  --bg-subtle: #1e1e24;
+  --bg-nav: rgba(11, 11, 13, 0.84);
+  --bg-overlay: rgba(0, 0, 0, 0.72);
+  --bg-row-hover: #1b1b21;
+  --border-hairline: #26262e;
+  --border-strong: #363640;
+  --border-subtle: #1e1e25;
+  --ink-primary: #f4f4f6;
+  --ink-secondary: #a1a1aa;
+  --ink-muted: #7e7e8a;
+  --ink-inverse: #0b0b0d;
+  --accent-primary: #f2542d;
+  --accent-primary-hover: #ff6b45;
+  --accent-primary-soft: rgba(242, 84, 45, 0.14);
+  --accent-primary-border: rgba(242, 84, 45, 0.36);
+  --highlight-bg: #facc15;
+  --highlight-border: #eab308;
+  --highlight-ink: #141416;
+  --accent-gold: #f59e0b;
+  --grade-green: #22c55e;
+  --grade-green-text: #86efac;
+  --grade-green-bg: rgba(34, 197, 94, 0.14);
+  --grade-green-border: rgba(34, 197, 94, 0.34);
+  --grade-amber: #f59e0b;
+  --grade-amber-text: #fde68a;
+  --grade-amber-bg: rgba(245, 158, 11, 0.14);
+  --grade-amber-border: rgba(245, 158, 11, 0.34);
+  --grade-red: #ef4444;
+  --grade-red-text: #fca5a5;
+  --grade-red-bg: rgba(239, 68, 68, 0.14);
+  --grade-red-border: rgba(239, 68, 68, 0.34);
+  --grade-red-hover: rgba(239, 68, 68, 0.24);
+  --badge-label-bg: #222229;
+  --badge-label-ink: #f4f4f6;
+  --badge-value-ink: #ffffff;
+  --nav-pill-bg: rgba(17, 17, 20, 0.94);
+  --nav-pill-border: #282830;
+  --nav-chip-bg: #22222a;
+  --nav-chip-hover: #2e2e38;
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.36);
+  --shadow-md: 0 4px 14px rgba(0, 0, 0, 0.42), 0 12px 32px rgba(0, 0, 0, 0.34);
+  --shadow-lg: 0 8px 24px rgba(0, 0, 0, 0.52), 0 24px 56px rgba(0, 0, 0, 0.44);
+  --shadow-dock: 0 8px 28px rgba(0, 0, 0, 0.5), 0 1px 3px rgba(0, 0, 0, 0.35);
 }
 
 @media print {

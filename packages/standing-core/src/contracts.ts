@@ -424,3 +424,28 @@ export function bytes32ToReportHash(value: `0x${string}`): string {
   );
   return "sha256:" + value.slice(2).toLowerCase();
 }
+
+export const PRIMARY_AGENT_SALT = keccak256(
+  toBytes("standing:primary:v1")
+).toLowerCase() as `0x${string}`;
+
+export function buildPrimaryProfilePayload(
+  agentId: string,
+  agentName?: string
+): {
+  name: string;
+  description: string;
+  capabilities: string[];
+  version: string;
+} {
+  const safeName =
+    agentName !== undefined && agentName.trim().length > 0
+      ? agentName.trim().slice(0, 64)
+      : `agent-${agentId.slice(0, 12)}`;
+  return {
+    name: safeName,
+    description: "Primary Standing Agent ID identity registered on BSC",
+    capabilities: ["primary-identity", "credit-attestation"],
+    version: "1.0.0",
+  };
+}

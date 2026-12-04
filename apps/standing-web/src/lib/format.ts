@@ -48,6 +48,14 @@ export function truncateHex(value: string, head = 6, tail = 4): string {
   return `${value.slice(0, head)}...${value.slice(-tail)}`;
 }
 
+export function truncateAgentId(agentId: string, head = 6, tail = 4): string {
+  const trimmed = agentId.trim();
+  if (!trimmed || trimmed.length <= head + tail + 3) {
+    return trimmed;
+  }
+  return `${trimmed.slice(0, head)}…${trimmed.slice(-tail)}`;
+}
+
 export function formatUtcTimestamp(iso: string | null | undefined): string {
   if (!iso) return "N/A";
   const ms = Date.parse(iso);

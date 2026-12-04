@@ -8,6 +8,7 @@ import {
   pluralize,
   truncateHex,
 } from "@/lib/format";
+import { AgentIdDisplay } from "@/components/AgentIdDisplay";
 
 export const dynamic = "force-dynamic";
 
@@ -144,7 +145,7 @@ export default async function StatsPage() {
                               href={`/agents/${encodeURIComponent(entry.agentId)}`}
                               className="inline-link"
                             >
-                              #{entry.agentId}
+                              <AgentIdDisplay agentId={entry.agentId} />
                             </Link>
                           ) : (
                             <span style={{ color: "var(--ink-muted)" }}>Unindexed</span>

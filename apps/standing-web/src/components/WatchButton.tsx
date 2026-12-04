@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { addWatch, removeWatch } from "@/lib/api";
+import { truncateAgentId } from "@/lib/format";
 
 interface WatchButtonProps {
   agentId: string;
@@ -52,7 +53,7 @@ export function WatchButton({
       const res = await addWatch(agentId, threshold, apiKey);
       if (res.ok) {
         setWatching(true);
-        setFeedback(`Watching agent #${agentId} (alert below ${threshold}).`);
+        setFeedback(`Watching agent #${truncateAgentId(agentId)} (alert below ${threshold}).`);
       } else {
         setIsError(true);
         setFeedback(
