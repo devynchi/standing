@@ -141,16 +141,27 @@ export interface BscAgentIdRpcClient {
   readTokenUri(tokenId: bigint): Promise<string | null>;
 }
 
+const MAX_OWNERSHIP_CACHE_ENTRIES = 1024;
+const VERIFIED_OWNERSHIP_CACHE_TTL_MS = 300_000;
+const NEGATIVE_OWNERSHIP_CACHE_TTL_MS = 60_000;
+
 export class BscAgentIdVerifier implements AgentIdVerifier {
   private readonly rpcClient: BscAgentIdRpcClient;
   private readonly storage?: StorageAdapter;
+  private readonly cache = new Map<
+    string,
+    { result: AgentIdOwnershipResult; expiresAtMs: number }
+  >();
+  private readonly nowFn: () => number;
 
   public constructor(params: {
     bscRpcUrl?: string;
     rpcClient?: BscAgentIdRpcClient;
     storage?: StorageAdapter;
+    nowFn?: () => number;
   }) {
     this.storage = params.storage;
+    this.nowFn = params.nowFn ?? (() => Date.now());
     if (params.rpcClient !== undefined) {
       this.rpcClient = params.rpcClient;
     } else {
@@ -202,11 +213,37 @@ export class BscAgentIdVerifier implements AgentIdVerifier {
     }
   }
 
+  private setCache(
+    key: string,
+    result: AgentIdOwnershipResult,
+    ttlMs: number
+  ): void {
+    if (this.cache.size >= MAX_OWNERSHIP_CACHE_ENTRIES) {
+      const oldestKey = this.cache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.cache.delete(oldestKey);
+      }
+    }
+    this.cache.set(key, {
+      result,
+      expiresAtMs: this.nowFn() + ttlMs,
+    });
+  }
+
   public async verifyOwnership(
     address: EthereumAddress,
     expectedAgentId?: string
   ): Promise<AgentIdOwnershipResult> {
     const normalized = address.toLowerCase() as EthereumAddress;
+    const cacheKey = `${normalized}:${expectedAgentId ?? ""}`;
+    const cached = this.cache.get(cacheKey);
+    if (cached !== undefined) {
+      if (this.nowFn() < cached.expiresAtMs) {
+        return cached.result;
+      }
+      this.cache.delete(cacheKey);
+    }
+
     let balanceBig: bigint;
     try {
       balanceBig = await this.rpcClient.readBalanceOf(normalized);
@@ -221,13 +258,15 @@ export class BscAgentIdVerifier implements AgentIdVerifier {
     }
 
     if (balanceBig <= 0n) {
-      return {
+      const emptyResult: AgentIdOwnershipResult = {
         verified: false,
         agentId: null,
         balance: 0,
         multipleAgentIds: false,
         tokenUri: null,
       };
+      this.setCache(cacheKey, emptyResult, NEGATIVE_OWNERSHIP_CACHE_TTL_MS);
+      return emptyResult;
     }
 
     const balance = balanceBig > 1000n ? 1000 : Number(balanceBig);
@@ -287,13 +326,15 @@ export class BscAgentIdVerifier implements AgentIdVerifier {
     }
 
     const tokenUri = await this.rpcClient.readTokenUri(resolvedId);
-    return {
+    const verifiedResult: AgentIdOwnershipResult = {
       verified: true,
       agentId: resolvedId.toString(),
       balance,
       multipleAgentIds,
       tokenUri,
     };
+    this.setCache(cacheKey, verifiedResult, VERIFIED_OWNERSHIP_CACHE_TTL_MS);
+    return verifiedResult;
   }
 }
 
@@ -482,6 +523,7 @@ export interface DashboardResponse {
     types: typeof STANDING_MANDATE_TYPES;
     primaryType: "StandingMandate";
   };
+  standingRegistryAddress: EthereumAddress | null;
   isDemo: boolean;
 }
 
@@ -1630,71 +1672,76 @@ export class StandingService {
         ? "active"
         : "pending";
 
-    if (input.registerTxHash !== undefined) {
-      if (this.config.standingRegistryAddress !== null) {
-        const publicClient = createPublicClient({
-          chain: bsc,
-          transport: http(this.config.bscRpcUrl),
-        });
-        const receipt = await publicClient.getTransactionReceipt({
-          hash: input.registerTxHash,
-        });
-        if (receipt.status !== "success") {
-          throw new StandingError(
-            "INVALID_INPUT",
-            "registerAgent transaction reverted on BSC"
-          );
-        }
-        const expectedRegistry = this.config.standingRegistryAddress.toLowerCase();
-        let matched = false;
-        for (let i = 0; i < receipt.logs.length; i += 1) {
-          const log = receipt.logs[i];
-          if (log === undefined || log.address.toLowerCase() !== expectedRegistry) {
-            continue;
-          }
-          try {
-            const decoded = decodeEventLog({
-              abi: STANDING_REGISTRY_ABI,
-              data: log.data,
-              topics: log.topics,
-            });
-            if (decoded.eventName === "AgentRegistered") {
-              const args = decoded.args as {
-                principal: string;
-                agentId: bigint;
-                agentKey: string;
-                profileHash: string;
-              };
-              if (
-                args.principal.toLowerCase() === principal.address.toLowerCase() &&
-                args.agentId.toString() === principal.agentId &&
-                args.agentKey.toLowerCase() === agentKey.toLowerCase() &&
-                args.profileHash.toLowerCase() === profileHash.toLowerCase()
-              ) {
-                matched = true;
-                break;
-              }
-            }
-          } catch {
-          }
-        }
-        if (!matched) {
-          throw new StandingError(
-            "INVALID_INPUT",
-            "Transaction receipt does not contain matching AgentRegistered event"
-          );
-        }
-        verifiedTxHash = input.registerTxHash;
-        verifiedStatus = "active";
-      } else if (this.isDemoMode()) {
-        verifiedTxHash = input.registerTxHash;
-        verifiedStatus = "active";
-      } else {
+    if (input.registerTxHash === undefined) {
+      if (this.config.standingRegistryAddress !== null || !this.isDemoMode()) {
         throw new StandingError(
           "INVALID_INPUT",
-          "STANDING_REGISTRY_ADDRESS must be configured to verify on-chain registerTxHash"
+          "On-chain StandingRegistry.registerAgent transaction hash (registerTxHash) is required"
         );
       }
+    } else if (this.config.standingRegistryAddress !== null) {
+      const publicClient = createPublicClient({
+        chain: bsc,
+        transport: http(this.config.bscRpcUrl),
+      });
+      const receipt = await publicClient.getTransactionReceipt({
+        hash: input.registerTxHash,
+      });
+      if (receipt.status !== "success") {
+        throw new StandingError(
+          "INVALID_INPUT",
+          "registerAgent transaction reverted on BSC"
+        );
+      }
+      const expectedRegistry = this.config.standingRegistryAddress.toLowerCase();
+      let matched = false;
+      for (let i = 0; i < receipt.logs.length; i += 1) {
+        const log = receipt.logs[i];
+        if (log === undefined || log.address.toLowerCase() !== expectedRegistry) {
+          continue;
+        }
+        try {
+          const decoded = decodeEventLog({
+            abi: STANDING_REGISTRY_ABI,
+            data: log.data,
+            topics: log.topics,
+          });
+          if (decoded.eventName === "AgentRegistered") {
+            const args = decoded.args as {
+              principal: string;
+              agentId: bigint;
+              agentKey: string;
+              profileHash: string;
+            };
+            if (
+              args.principal.toLowerCase() === principal.address.toLowerCase() &&
+              args.agentId.toString() === principal.agentId &&
+              args.agentKey.toLowerCase() === agentKey.toLowerCase() &&
+              args.profileHash.toLowerCase() === profileHash.toLowerCase()
+            ) {
+              matched = true;
+              break;
+            }
+          }
+        } catch {
+        }
+      }
+      if (!matched) {
+        throw new StandingError(
+          "INVALID_INPUT",
+          "Transaction receipt does not contain matching AgentRegistered event"
+        );
+      }
+      verifiedTxHash = input.registerTxHash;
+      verifiedStatus = "active";
+    } else if (this.isDemoMode()) {
+      verifiedTxHash = input.registerTxHash;
+      verifiedStatus = "active";
+    } else {
+      throw new StandingError(
+        "INVALID_INPUT",
+        "STANDING_REGISTRY_ADDRESS must be configured to verify on-chain registerTxHash"
+      );
     }
 
     const nowIso = new Date(nowMs).toISOString();
@@ -1958,6 +2005,7 @@ export class StandingService {
         types: STANDING_MANDATE_TYPES,
         primaryType: "StandingMandate",
       },
+      standingRegistryAddress: this.config.standingRegistryAddress,
       isDemo: isDemoRecord(agent, this.storage),
     };
   }

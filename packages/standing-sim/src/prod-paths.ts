@@ -8,6 +8,7 @@ import {
   REPORT_PRICE_USDT_UNITS,
   SqliteStorageAdapter,
   generateEd25519KeyPair,
+  type Bytes32,
   type EthereumAddress,
   type TxHash,
 } from "@standing/core";
@@ -190,20 +191,25 @@ export async function verifyShippingApiPaths(seed: number): Promise<number> {
       `before=${beforeScoreReports} after=${afterScoreReports}`
     );
 
-    const pendingFleet = await service.registerFleetAgent(
-      { agentId: "7001", address: principalAcct.address.toLowerCase() as EthereumAddress, authMethod: "api_key" },
-      { name: "pending-bot", description: "d", capabilities: ["a"] },
-      nowMs
-    );
+    let fleetWithoutTxRejected = false;
+    try {
+      await service.registerFleetAgent(
+        { agentId: "7001", address: principalAcct.address.toLowerCase() as EthereumAddress, authMethod: "api_key" },
+        { name: "unverified-bot", description: "d", capabilities: ["a"] },
+        nowMs
+      );
+    } catch {
+      fleetWithoutTxRejected = true;
+    }
     assertCheck(
-      "PROD_FLEET_PENDING_UNVERIFIED",
-      pendingFleet.fleetAgent.status === "pending" && pendingFleet.fleetAgent.registerTxHash === null,
-      pendingFleet.fleetAgent.status
+      "PROD_FLEET_REQUIRES_ONCHAIN_TX",
+      fleetWithoutTxRejected && storage.listFleetAgentsByAgentId("7001").length === 0,
+      `rejected=${fleetWithoutTxRejected} count=${storage.listFleetAgentsByAgentId("7001").length}`
     );
 
     const statsBeforePay = await service.getVerifiedStatsProof(new Date(nowMs).toISOString());
     assertCheck(
-      "PROD_STATS_EXCLUDES_PENDING_FLEET",
+      "PROD_STATS_EXCLUDES_UNVERIFIED_FLEET",
       statsBeforePay.uniqueRegistrants === 0 && statsBeforePay.totalFleetAgents === 0,
       `registrants=${statsBeforePay.uniqueRegistrants}`
     );
@@ -256,6 +262,30 @@ export async function verifyShippingApiPaths(seed: number): Promise<number> {
       replayRejected = true;
     }
     assertCheck("PROD_X402_REPLAY_REJECTED", replayRejected, "replay must fail");
+
+    if (paid.status === "paid") {
+      const testAgentKey = `0x${"ab".repeat(32)}` as Bytes32;
+      const testAnchorTx = `0x${"cd".repeat(32)}` as TxHash;
+      const attached = storage.attachReportAnchorByHash(
+        testAgentKey,
+        paid.report.reportHash,
+        {
+          contract: treasury,
+          txHash: testAnchorTx,
+          blockNumber: 136465700,
+          agentKey: testAgentKey,
+        }
+      );
+      const reloaded = storage.getReportById(paid.report.reportId);
+      assertCheck(
+        "PROD_ANCHOR_ATTACH_NULL_AGENT_KEY",
+        attached &&
+          reloaded !== null &&
+          reloaded.onchainAnchor !== undefined &&
+          reloaded.onchainAnchor.txHash === testAnchorTx,
+        `attached=${String(attached)}`
+      );
+    }
 
     return checks;
   } finally {

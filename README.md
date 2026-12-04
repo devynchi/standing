@@ -8,6 +8,12 @@ Standing is the Agent ID-native credit bureau for the agent economy on BNB Smart
 
 Standing verifies a principal's non-transferable **Binance Agent ID** (`0x60b9262456de011f7d15a54cdd8c48baaa8b022f`), supports fleet agents rooted in that principal identity, computes a deterministic credit score (**300–850**, grade **AAA–CCC**) with a recommended USD exposure limit, issues **Ed25519-signed portable reports** (`standing.report.v1`), anchors report hashes on-chain via an immutable zero-custody `StandingRegistry`, sells reports via on-chain verified **x402** BSC USDT payments, and exposes **REST**, **Streamable HTTP MCP**, and **on-chain** interfaces.
 
+## Live Deployment (BSC Mainnet)
+
+- **Web App:** https://standing-web-chi.vercel.app/
+- **API & MCP (`POST /mcp`):** https://standing-bsc-api.fly.dev
+- **StandingRegistry (BSC Mainnet, chainId 56):** `0xDaf643ba3FdEaf9A2981B5cF93B6F910fA371249` (deployed at block `136465651`)
+
 ---
 
 ## How to Use
@@ -136,7 +142,7 @@ See [.env.example](./.env.example) for the full template.
 Standing verifies correctness via deterministic stateful simulations and Foundry stateful invariants (zero unit tests):
 
 - `pnpm contracts:sim` — 12 Foundry `invariant_*` checks (`fail_on_revert = true`, `512` runs × `64` depth = `32,768` calls per invariant).
-- `pnpm standing:sim` — Seeded `mulberry32` simulation (`SIM_SEED=1337`, `SIM_STEPS=10000`, `337,281` invariant checks). Reproduce any seed with `SIM_SEED=<seed> SIM_STEPS=100000 pnpm standing:sim`.
+- `pnpm standing:sim` — Seeded `mulberry32` simulation (`SIM_SEED=1337`, `SIM_STEPS=10000`, `337,451` invariant checks across stateful simulation + shipping API paths). Reproduce any seed with `SIM_SEED=<seed> SIM_STEPS=100000 pnpm standing:sim`.
 - `pnpm --filter @standing/web tokens:check` — Enforces strict canonical design token usage across `apps/standing-web/`.
 
 ---

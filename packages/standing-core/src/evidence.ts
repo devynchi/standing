@@ -114,7 +114,11 @@ export function extractAuthorityAuditSignals(
   const fleetAgents = storage.listFleetAgentsByAgentId(agentId);
   for (let i = 0; i < fleetAgents.length; i += 1) {
     const fleet = fleetAgents[i];
-    if (fleet === undefined) {
+    if (
+      fleet === undefined ||
+      fleet.status !== "active" ||
+      fleet.registerTxHash === null
+    ) {
       continue;
     }
     const profile = parseJsonSafe(fleet.profileJson);
@@ -144,6 +148,29 @@ export function extractAuthorityAuditSignals(
   };
 }
 
+function readObservedAgentIdMintIso(
+  storage: StorageAdapter,
+  agentId: string
+): string | undefined {
+  const logs = storage.listAuditLogs(MAX_LIST_LIMIT);
+  for (let i = 0; i < logs.length; i += 1) {
+    const log = logs[i];
+    if (
+      log === undefined ||
+      log.targetId !== agentId ||
+      log.action !== "agent_id_mint_observed"
+    ) {
+      continue;
+    }
+    const meta = parseJsonSafe(log.metadataJson);
+    const mintedAtIso = meta["mintedAtIso"];
+    if (typeof mintedAtIso === "string" && Number.isFinite(Date.parse(mintedAtIso))) {
+      return mintedAtIso;
+    }
+  }
+  return undefined;
+}
+
 export function buildCanonicalScoringEvidence(params: {
   storage: StorageAdapter;
   agent: AgentRecord;
@@ -162,28 +189,25 @@ export function buildCanonicalScoringEvidence(params: {
     .filter((r) => !r.isPrimary && r.address.toLowerCase() !== agent.address.toLowerCase())
     .map((r) => r.address);
 
+  const observedMintIso =
+    params.agentIdMintedAtIso ?? readObservedAgentIdMintIso(storage, agent.agentId);
   const ageCandidatesMs: number[] = [];
-  if (params.agentIdMintedAtIso !== undefined) {
-    const mintedMs = Date.parse(params.agentIdMintedAtIso);
+  if (observedMintIso !== undefined) {
+    const mintedMs = Date.parse(observedMintIso);
     if (Number.isFinite(mintedMs)) {
       ageCandidatesMs.push(mintedMs);
     }
-  }
-  if (walletStats?.firstTxAt !== null && walletStats?.firstTxAt !== undefined) {
-    const firstTxMs = Date.parse(walletStats.firstTxAt);
-    if (Number.isFinite(firstTxMs)) {
-      ageCandidatesMs.push(firstTxMs);
+  } else {
+    if (agent.claimedAt !== null) {
+      const claimedMs = Date.parse(agent.claimedAt);
+      if (Number.isFinite(claimedMs)) {
+        ageCandidatesMs.push(claimedMs);
+      }
     }
-  }
-  if (agent.claimedAt !== null) {
-    const claimedMs = Date.parse(agent.claimedAt);
-    if (Number.isFinite(claimedMs)) {
-      ageCandidatesMs.push(claimedMs);
+    const createdMs = Date.parse(agent.createdAt);
+    if (Number.isFinite(createdMs)) {
+      ageCandidatesMs.push(createdMs);
     }
-  }
-  const createdMs = Date.parse(agent.createdAt);
-  if (Number.isFinite(createdMs)) {
-    ageCandidatesMs.push(createdMs);
   }
   const earliestIdentityIso =
     ageCandidatesMs.length > 0

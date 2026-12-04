@@ -4,6 +4,7 @@ import {
   Bytes32Schema,
   EthereumAddressSchema,
   KeyRing,
+  MAX_BATCH_BLOCKS,
   MAX_LIST_LIMIT,
   SqliteStorageAdapter,
   importEd25519SigningKey,
@@ -11,13 +12,17 @@ import {
   type EthereumAddress,
 } from "@standing/core";
 import {
+  AgentIdClient,
   DEFAULT_BSC_RPC_URL,
   createBscPublicClient,
 } from "./agent-id-client.js";
 import { BscScanClient } from "./bscscan-client.js";
 import {
   AttestorClient,
+  DEFAULT_MAX_BATCHES_PER_RUN,
+  MAX_BATCHES_PER_RUN,
   RegistryIndexer,
+  readOnchainProfile,
   type RegistrySyncSummary,
 } from "./registry-indexer.js";
 import {
@@ -26,6 +31,7 @@ import {
   MIN_RECOMPUTE_INTERVAL_MS,
   RecomputeScheduler,
   recomputeAllAgents,
+  type AgentOwnershipStatus,
   type RecomputeAllSummary,
 } from "./stats-recompute.js";
 
@@ -33,7 +39,19 @@ const MAX_AUTO_ANCHORS_PER_PASS = 20;
 
 const IndexerEnvSchema = z.object({
   BSC_RPC_URL: z.string().min(1).default(DEFAULT_BSC_RPC_URL),
+  BSC_LOGS_RPC_URL: z
+    .string()
+    .optional()
+    .transform((v) =>
+      v !== undefined && v.trim().length > 0 ? v.trim() : undefined
+    ),
   BSCSCAN_API_KEY: z.string().optional(),
+  BSCSCAN_API_URL: z
+    .string()
+    .optional()
+    .transform((v) =>
+      v !== undefined && v.trim().length > 0 ? v.trim() : undefined
+    ),
   STANDING_REGISTRY_ADDRESS: z
     .string()
     .optional()
@@ -64,6 +82,18 @@ const IndexerEnvSchema = z.object({
     .min(MIN_RECOMPUTE_INTERVAL_MS)
     .max(MAX_RECOMPUTE_INTERVAL_MS)
     .default(DEFAULT_RECOMPUTE_INTERVAL_MS),
+  INDEXER_BLOCK_BATCH_SIZE: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(MAX_BATCH_BLOCKS)
+    .default(MAX_BATCH_BLOCKS),
+  INDEXER_MAX_BATCHES_PER_RUN: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(MAX_BATCHES_PER_RUN)
+    .default(DEFAULT_MAX_BATCHES_PER_RUN),
   REGISTRY_START_BLOCK: z.coerce.number().int().nonnegative().default(0),
 });
 
@@ -96,7 +126,11 @@ function logEvent(level: "info" | "error", event: string, data: Record<string, u
 export async function runIndexerPass(params: {
   storage: SqliteStorageAdapter;
   rpcUrl: string;
+  logsRpcUrl?: string;
+  maxBatchBlocks?: number;
+  maxBatchesPerRun?: number;
   bscScanApiKey?: string;
+  bscScanApiUrl?: string;
   registryAddress?: EthereumAddress;
   attestorPrivateKey?: Bytes32;
   keyRing?: KeyRing;
@@ -104,14 +138,21 @@ export async function runIndexerPass(params: {
 }): Promise<IndexerPassResult> {
   const startedAt = new Date().toISOString();
   const publicClient = createBscPublicClient(params.rpcUrl);
+  const effectiveLogsRpcUrl = params.logsRpcUrl ?? params.rpcUrl;
+  const logsPublicClient =
+    effectiveLogsRpcUrl === params.rpcUrl
+      ? publicClient
+      : createBscPublicClient(effectiveLogsRpcUrl);
 
   let registrySync: RegistrySyncSummary | null = null;
   if (params.registryAddress !== undefined) {
     const registryIndexer = new RegistryIndexer({
       registryAddress: params.registryAddress,
       storage: params.storage,
-      publicClient,
+      publicClient: logsPublicClient,
       startBlock: params.registryStartBlock,
+      maxBatchBlocks: params.maxBatchBlocks,
+      maxBatchesPerRun: params.maxBatchesPerRun,
     });
     registrySync = await registryIndexer.syncOnce();
     if (registrySync.toBlock > 0) {
@@ -126,12 +167,14 @@ export async function runIndexerPass(params: {
 
   let bscScanIndexedAddresses = 0;
   let bscScanErrors = 0;
-  if (
-    params.bscScanApiKey !== undefined &&
-    params.bscScanApiKey.trim().length > 0
-  ) {
+  const hasBscScanKey =
+    params.bscScanApiKey !== undefined && params.bscScanApiKey.trim().length > 0;
+  const hasAlchemyRpc = params.rpcUrl.toLowerCase().includes("alchemy.com");
+  if (hasBscScanKey || hasAlchemyRpc) {
     const bscScanClient = new BscScanClient({
-      apiKey: params.bscScanApiKey.trim(),
+      apiKey: hasBscScanKey ? params.bscScanApiKey?.trim() : undefined,
+      baseUrl: params.bscScanApiUrl,
+      rpcUrl: hasAlchemyRpc ? params.rpcUrl : undefined,
     });
     const claimedEntries = params.storage.listAgents({
       status: "claimed",
@@ -159,8 +202,46 @@ export async function runIndexerPass(params: {
     }
   }
 
+  const agentIdClient = new AgentIdClient({ publicClient });
+  const verifiedByAgentId = new Map<string, AgentOwnershipStatus>();
+  const allAgentsForCheck = params.storage.listAgents({
+    limit: MAX_LIST_LIMIT,
+    offset: 0,
+  });
+  for (let i = 0; i < allAgentsForCheck.length; i += 1) {
+    const entry = allAgentsForCheck[i];
+    if (entry === undefined) {
+      continue;
+    }
+    try {
+      const [balance, owner] = await Promise.all([
+        agentIdClient.readBalance(entry.agent.address),
+        agentIdClient.readOwnerOf(entry.agent.agentId),
+      ]);
+      const verified =
+        balance > 0n &&
+        owner !== null &&
+        owner.toLowerCase() === entry.agent.address.toLowerCase();
+      verifiedByAgentId.set(entry.agent.agentId, {
+        verified,
+        multipleAgentIds: balance > 1n,
+      });
+    } catch (err: unknown) {
+      verifiedByAgentId.set(entry.agent.agentId, {
+        verified: false,
+        multipleAgentIds: false,
+      });
+      logEvent("error", "agent_id_verify_failed", {
+        agentId: entry.agent.agentId,
+        address: entry.agent.address,
+        message: err instanceof Error ? err.message : "unknown_error",
+      });
+    }
+  }
+
   const recompute = recomputeAllAgents(params.storage, {
     keyRing: params.keyRing,
+    verifiedByAgentId,
   });
 
   let autoAnchoredCount = 0;
@@ -205,11 +286,30 @@ export async function runIndexerPass(params: {
         const report =
           params.storage.getLatestReportByAgentKey(fleet.agentKey) ??
           params.storage.getLatestReportByAgentId(entry.agent.agentId);
-        if (report === null || report.onchainAnchor !== null) {
+        if (report === null || report.onchainAnchor !== undefined) {
           continue;
         }
         const expiresAtMs = Date.parse(report.expiresAt);
         if (!Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs) {
+          continue;
+        }
+        try {
+          const onchainProfile = await readOnchainProfile(
+            publicClient,
+            params.registryAddress,
+            fleet.agentKey
+          );
+          if (!onchainProfile.exists) {
+            continue;
+          }
+        } catch (err: unknown) {
+          autoAnchorErrors += 1;
+          logEvent("error", "auto_anchor_profile_check_failed", {
+            agentId: entry.agent.agentId,
+            agentKey: fleet.agentKey,
+            reportId: report.reportId,
+            message: err instanceof Error ? err.message : "unknown_error",
+          });
           continue;
         }
         attempted += 1;
@@ -219,16 +319,12 @@ export async function runIndexerPass(params: {
             fleet.agentKey,
             true
           );
-          params.storage.attachReportAnchorByHash(
-            fleet.agentKey,
-            report.reportHash,
-            {
-              contract: params.registryAddress,
-              txHash: anchorResult.txHash,
-              blockNumber: anchorResult.blockNumber ?? 0,
-              agentKey: fleet.agentKey,
-            }
-          );
+          params.storage.attachReportAnchor(report.reportId, {
+            contract: params.registryAddress,
+            txHash: anchorResult.txHash,
+            blockNumber: anchorResult.blockNumber ?? 0,
+            agentKey: fleet.agentKey,
+          });
           autoAnchoredCount += 1;
         } catch (err: unknown) {
           autoAnchorErrors += 1;
@@ -314,7 +410,11 @@ async function main(): Promise<void> {
     const summary = await runIndexerPass({
       storage,
       rpcUrl: env.BSC_RPC_URL,
+      logsRpcUrl: env.BSC_LOGS_RPC_URL ?? env.BSC_RPC_URL,
+      maxBatchBlocks: env.INDEXER_BLOCK_BATCH_SIZE,
+      maxBatchesPerRun: env.INDEXER_MAX_BATCHES_PER_RUN,
       bscScanApiKey: env.BSCSCAN_API_KEY,
+      bscScanApiUrl: env.BSCSCAN_API_URL,
       registryAddress: env.STANDING_REGISTRY_ADDRESS,
       attestorPrivateKey: env.ATTESTOR_PRIVATE_KEY,
       keyRing,
@@ -326,6 +426,7 @@ async function main(): Promise<void> {
       bscScanErrors: summary.bscScanErrors,
       scannedAgents: summary.recompute.scannedAgents,
       evaluatedCount: summary.recompute.evaluatedCount,
+      reportsPersistedCount: summary.recompute.reportsPersistedCount,
       skippedUnverifiedCount: summary.recompute.skippedUnverifiedCount,
       errorCount: summary.recompute.errorCount,
       autoAnchoredCount: summary.autoAnchoredCount,
@@ -369,6 +470,12 @@ async function main(): Promise<void> {
   logEvent("info", "indexer_started", {
     dbPath,
     intervalMs: env.INDEXER_INTERVAL_MS,
+    maxBatchBlocks: env.INDEXER_BLOCK_BATCH_SIZE,
+    maxBatchesPerRun: env.INDEXER_MAX_BATCHES_PER_RUN,
+    separateLogsRpc:
+      env.BSC_LOGS_RPC_URL !== undefined &&
+      env.BSC_LOGS_RPC_URL !== env.BSC_RPC_URL,
+    signingKeyConfigured: keyRing !== undefined,
     registryConfigured: env.STANDING_REGISTRY_ADDRESS !== undefined,
     autoAnchorConfigured:
       env.STANDING_REGISTRY_ADDRESS !== undefined &&

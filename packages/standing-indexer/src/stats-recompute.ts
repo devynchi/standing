@@ -47,11 +47,17 @@ export interface RecomputedAgentScore {
   computedAt: string;
 }
 
+export interface AgentOwnershipStatus {
+  verified: boolean;
+  multipleAgentIds: boolean;
+}
+
 export interface RecomputeAllOptions {
   evaluatedAtIso?: string;
   maxPages?: number;
   pageSize?: number;
   agentIdVerifiedOverride?: boolean;
+  verifiedByAgentId?: ReadonlyMap<string, AgentOwnershipStatus>;
   keyRing?: KeyRing;
   reportRefreshIntervalMs?: number;
 }
@@ -60,6 +66,7 @@ export interface RecomputeAllSummary {
   computedAt: string;
   scannedAgents: number;
   evaluatedCount: number;
+  reportsPersistedCount: number;
   skippedUnverifiedCount: number;
   errorCount: number;
   results: RecomputedAgentScore[];
@@ -156,6 +163,7 @@ export function recomputeAllAgents(
 
   let scannedAgents = 0;
   let evaluatedCount = 0;
+  let reportsPersistedCount = 0;
   let skippedUnverifiedCount = 0;
   let errorCount = 0;
   const results: RecomputedAgentScore[] = [];
@@ -174,9 +182,17 @@ export function recomputeAllAgents(
       }
       scannedAgents += 1;
       try {
+        const ownership = options.verifiedByAgentId?.get(entry.agent.agentId);
+        const agentIdVerified =
+          options.agentIdVerifiedOverride ??
+          (ownership !== undefined
+            ? ownership.verified
+            : entry.agent.status === "claimed" || entry.agent.claimedAt !== null);
+        const multipleAgentIds = ownership?.multipleAgentIds ?? false;
         const recomputed = recomputeAgentScore(storage, entry.agent.agentId, {
           evaluatedAtIso: computedAt,
-          agentIdVerified: options.agentIdVerifiedOverride,
+          agentIdVerified,
+          multipleAgentIds,
         });
         if (options.keyRing !== undefined) {
           const refreshMs = options.reportRefreshIntervalMs ?? 3_600_000;
@@ -185,15 +201,15 @@ export function recomputeAllAgents(
           const shouldPersist =
             existingReport === null ||
             !Number.isFinite(Date.parse(existingReport.issuedAt)) ||
-            nowMs - Date.parse(existingReport.issuedAt) >= refreshMs;
+            nowMs - Date.parse(existingReport.issuedAt) >= refreshMs ||
+            existingReport.score !== recomputed.evaluation.score ||
+            existingReport.grade !== recomputed.evaluation.grade;
           if (shouldPersist) {
             const bundle = buildCanonicalScoringEvidence({
               storage,
               agent: entry.agent,
-              agentIdVerified:
-                options.agentIdVerifiedOverride ??
-                (entry.agent.status === "claimed" || entry.agent.claimedAt !== null),
-              multipleAgentIds: false,
+              agentIdVerified,
+              multipleAgentIds,
               nowMs: Number.isFinite(nowMs) ? nowMs : Date.now(),
             });
             const issuedAt = new Date(
@@ -229,6 +245,7 @@ export function recomputeAllAgents(
             };
             const signed = signReport(unsignedReport, options.keyRing.getActiveSigningKey(Number.isFinite(nowMs) ? nowMs : Date.now()));
             storage.insertReport(signed, null);
+            reportsPersistedCount += 1;
           }
         }
         evaluatedCount += 1;
@@ -265,6 +282,7 @@ export function recomputeAllAgents(
     computedAt,
     scannedAgents,
     evaluatedCount,
+    reportsPersistedCount,
     skippedUnverifiedCount,
     errorCount,
     results,

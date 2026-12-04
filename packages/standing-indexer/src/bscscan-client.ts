@@ -1,16 +1,19 @@
 import { z } from "zod";
 import {
   APPROVE_METHOD_SELECTOR,
+  BINANCE_AGENT_ID_CONTRACT,
   BSC_USDC_CONTRACT,
   BSC_USDT_CONTRACT,
   EthereumAddressSchema,
   MAX_API_RECORDS,
   MAX_BACKFILL_TXS,
+  MAX_LIST_LIMIT,
   MAX_RETRY_ATTEMPTS,
   StandingError,
   WalletStatsSchema,
   assertPostcondition,
   assertPrecondition,
+  generateId,
   retryWithBackoff,
   type EthereumAddress,
   type RetryOptions,
@@ -18,11 +21,13 @@ import {
   type WalletStats,
 } from "@standing/core";
 
-export const DEFAULT_BSCSCAN_API_URL = "https://api.bscscan.com/api" as const;
+export const DEFAULT_BSCSCAN_API_URL =
+  "https://api.etherscan.io/v2/api?chainid=56" as const;
 export const UNLIMITED_APPROVAL_THRESHOLD = 1n << 255n;
 export const DEFAULT_CACHE_TTL_MS = 300_000 as const;
 export const DEFAULT_CACHE_MAX_ENTRIES = 500 as const;
 export const MAX_CACHE_ENTRIES = 2000 as const;
+const MAX_ALCHEMY_TRANSFERS_PER_DIRECTION = 100 as const;
 
 export const DEFAULT_KNOWN_BSC_ROUTERS: readonly EthereumAddress[] = [
   "0x10ed43c718714eb63d5aa57b78b54704e256024e",
@@ -63,6 +68,42 @@ const BscScanApiEnvelopeSchema = z.object({
   result: z.union([z.array(z.unknown()), z.string()]),
 });
 
+const AlchemyTransferItemSchema = z.object({
+  blockNum: z.string(),
+  hash: z.string(),
+  from: z.string(),
+  to: z.string().nullable().optional(),
+  category: z.string(),
+  erc721TokenId: z.string().nullable().optional(),
+  tokenId: z.string().nullable().optional(),
+  rawContract: z
+    .object({
+      value: z.string().nullable().optional(),
+      address: z.string().nullable().optional(),
+      decimal: z.string().nullable().optional(),
+    })
+    .optional(),
+  metadata: z
+    .object({
+      blockTimestamp: z.string().optional(),
+    })
+    .optional(),
+});
+
+const AlchemyTransfersRpcResponseSchema = z.object({
+  result: z
+    .object({
+      transfers: z.array(AlchemyTransferItemSchema),
+    })
+    .optional(),
+  error: z
+    .object({
+      code: z.number().optional(),
+      message: z.string().optional(),
+    })
+    .optional(),
+});
+
 export type BscScanNormalTx = z.infer<typeof BscScanNormalTxSchema>;
 export type BscScanTokenTx = z.infer<typeof BscScanTokenTxSchema>;
 
@@ -87,6 +128,7 @@ export interface BscScanWalletIndexResult {
 export interface BscScanClientOptions {
   apiKey?: string;
   baseUrl?: string;
+  rpcUrl?: string;
   knownRouters?: readonly EthereumAddress[];
   cacheTtlMs?: number;
   cacheMaxEntries?: number;
@@ -266,6 +308,7 @@ function isStablecoinContract(contractAddress: string): boolean {
 export class BscScanClient {
   private readonly apiKey: string;
   private readonly baseUrl: string;
+  private readonly rpcUrl: string;
   private readonly knownRouters: ReadonlySet<string>;
   private readonly cache: BoundedTtlCache<string, unknown>;
   private readonly pageSize: number;
@@ -303,6 +346,7 @@ export class BscScanClient {
 
     this.apiKey = options.apiKey ?? "";
     this.baseUrl = options.baseUrl ?? DEFAULT_BSCSCAN_API_URL;
+    this.rpcUrl = options.rpcUrl ?? "";
     this.pageSize = pageSize;
     this.maxBackfillTxs = maxBackfillTxs;
     this.fetchFn = options.fetchFn ?? fetch;
@@ -600,10 +644,8 @@ export class BscScanClient {
     options: { linkedAddresses?: readonly EthereumAddress[] } = {}
   ): Promise<BscScanWalletIndexResult> {
     const normalized = EthereumAddressSchema.parse(address);
-    const [normalResult, tokenResult] = await Promise.all([
-      this.fetchNormalTransactions(normalized, this.maxBackfillTxs),
-      this.fetchTokenTransfers(normalized, this.maxBackfillTxs),
-    ]);
+    const { normalResult, tokenResult } =
+      await this.fetchHistoryForAddress(normalized);
 
     return this.computeWalletStatsFromHistory(
       normalized,
@@ -637,10 +679,8 @@ export class BscScanClient {
       ...linkedAddresses.map((a) => a.toLowerCase()),
     ]);
 
-    const [normalResult, tokenResult] = await Promise.all([
-      this.fetchNormalTransactions(normalized, this.maxBackfillTxs),
-      this.fetchTokenTransfers(normalized, this.maxBackfillTxs),
-    ]);
+    const { normalResult, tokenResult, agentIdMint } =
+      await this.fetchHistoryForAddress(normalized, agent.agentId);
 
     const result = this.computeWalletStatsFromHistory(
       normalized,
@@ -741,6 +781,37 @@ export class BscScanClient {
           occurredAt: new Date(tsSec * 1000).toISOString(),
           metadataJson: JSON.stringify({ blockNumber: tx.blockNumber }),
         });
+      }
+
+      if (agentIdMint !== undefined) {
+        if (agent.firstSeenBlock === 0 || agentIdMint.blockNumber < agent.firstSeenBlock) {
+          storage.upsertAgent({
+            ...agent,
+            firstSeenBlock: agentIdMint.blockNumber,
+            updatedAt: new Date(this.nowFn()).toISOString(),
+          });
+        }
+        const existingLogs = storage.listAuditLogs(MAX_LIST_LIMIT);
+        const alreadyRecorded = existingLogs.some(
+          (log) =>
+            log.targetId === agent.agentId &&
+            log.action === "agent_id_mint_observed"
+        );
+        if (!alreadyRecorded) {
+          storage.insertAuditLog({
+            id: generateId("aud"),
+            actor: normalized,
+            action: "agent_id_mint_observed",
+            targetType: "agent",
+            targetId: agent.agentId,
+            metadataJson: JSON.stringify({
+              mintedAtIso: agentIdMint.mintedAtIso,
+              blockNumber: agentIdMint.blockNumber,
+              txHash: agentIdMint.txHash,
+            }),
+            createdAt: new Date(this.nowFn()).toISOString(),
+          });
+        }
       }
 
       if (result.latestBlockNumber > 0) {
@@ -873,10 +944,242 @@ export class BscScanClient {
           action,
         });
       }
+      const nonRetryable =
+        messageLower.includes("not supported for this chain") ||
+        messageLower.includes("invalid api key") ||
+        messageLower.includes("upgrade your api plan");
       throw new StandingError("INTERNAL_ERROR", "BscScan API returned error", {
         action,
         message: envelope.message,
+        detail: envelope.result,
+        nonRetryable,
       });
-    }, this.retryOptions);
+    }, {
+      ...this.retryOptions,
+      shouldRetry: (err, attempt) => {
+        if (err instanceof StandingError && err.details?.["nonRetryable"] === true) {
+          return false;
+        }
+        return this.retryOptions.shouldRetry
+          ? this.retryOptions.shouldRetry(err, attempt)
+          : true;
+      },
+    });
+  }
+
+  private async fetchHistoryForAddress(
+    address: EthereumAddress,
+    agentId?: string
+  ): Promise<{
+    normalResult: { transactions: BscScanNormalTx[]; truncated: boolean };
+    tokenResult: { transfers: BscScanTokenTx[]; truncated: boolean };
+    agentIdMint?: { blockNumber: number; mintedAtIso: string; txHash: string };
+  }> {
+    if (this.apiKey.length > 0) {
+      try {
+        const [normalResult, tokenResult] = await Promise.all([
+          this.fetchNormalTransactions(address, this.maxBackfillTxs),
+          this.fetchTokenTransfers(address, this.maxBackfillTxs),
+        ]);
+        return { normalResult, tokenResult };
+      } catch (err: unknown) {
+        if (this.rpcUrl.length === 0) {
+          throw err;
+        }
+      }
+    }
+
+    if (this.rpcUrl.length > 0) {
+      return this.fetchHistoryViaAlchemyRpc(address, agentId);
+    }
+
+    const [normalResult, tokenResult] = await Promise.all([
+      this.fetchNormalTransactions(address, this.maxBackfillTxs),
+      this.fetchTokenTransfers(address, this.maxBackfillTxs),
+    ]);
+    return { normalResult, tokenResult };
+  }
+
+  private async fetchAlchemyDirection(
+    direction: "fromAddress" | "toAddress",
+    address: EthereumAddress
+  ): Promise<z.infer<typeof AlchemyTransferItemSchema>[]> {
+    const maxCountHex = "0x" + MAX_ALCHEMY_TRANSFERS_PER_DIRECTION.toString(16);
+    const body = JSON.stringify({
+      jsonrpc: "2.0",
+      id: direction === "fromAddress" ? 1 : 2,
+      method: "alchemy_getAssetTransfers",
+      params: [
+        {
+          fromBlock: "0x0",
+          toBlock: "latest",
+          [direction]: address,
+          category: ["external", "erc20", "erc721"],
+          withMetadata: true,
+          excludeZeroValue: false,
+          maxCount: maxCountHex,
+          order: "desc",
+        },
+      ],
+    });
+
+    const response = await this.fetchFn(this.rpcUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body,
+    });
+    if (!response.ok) {
+      throw new StandingError(
+        "INTERNAL_ERROR",
+        "Alchemy getAssetTransfers HTTP request failed",
+        { status: response.status, direction }
+      );
+    }
+    const payload = (await response.json()) as unknown;
+    const parsed = AlchemyTransfersRpcResponseSchema.safeParse(payload);
+    if (!parsed.success || parsed.data.error !== undefined || parsed.data.result === undefined) {
+      throw new StandingError(
+        "INTERNAL_ERROR",
+        parsed.success && parsed.data.error?.message !== undefined
+          ? parsed.data.error.message
+          : "Malformed Alchemy getAssetTransfers response",
+        { direction }
+      );
+    }
+    return parsed.data.result.transfers;
+  }
+
+  private async fetchHistoryViaAlchemyRpc(
+    address: EthereumAddress,
+    agentId?: string
+  ): Promise<{
+    normalResult: { transactions: BscScanNormalTx[]; truncated: boolean };
+    tokenResult: { transfers: BscScanTokenTx[]; truncated: boolean };
+    agentIdMint?: { blockNumber: number; mintedAtIso: string; txHash: string };
+  }> {
+    const [outbound, inbound] = await Promise.all([
+      this.fetchAlchemyDirection("fromAddress", address),
+      this.fetchAlchemyDirection("toAddress", address),
+    ]);
+
+    const combined = [...outbound, ...inbound];
+    const normalByHash = new Map<string, BscScanNormalTx>();
+    const tokenByKey = new Map<string, BscScanTokenTx>();
+    const agentIdContractLower = BINANCE_AGENT_ID_CONTRACT.toLowerCase();
+    let agentIdMint:
+      | { blockNumber: number; mintedAtIso: string; txHash: string }
+      | undefined;
+
+    for (let i = 0; i < combined.length; i += 1) {
+      const item = combined[i];
+      if (item === undefined) {
+        continue;
+      }
+      const blockNumInt = Number.parseInt(item.blockNum, 16);
+      if (!Number.isSafeInteger(blockNumInt) || blockNumInt < 0) {
+        continue;
+      }
+      const isoTs = item.metadata?.blockTimestamp;
+      const tsMs = isoTs !== undefined ? Date.parse(isoTs) : Number.NaN;
+      const tsSec = Number.isFinite(tsMs) && tsMs >= 0 ? Math.floor(tsMs / 1000) : 0;
+      const fromLower = item.from.toLowerCase();
+      const toLower = (item.to ?? "").toLowerCase();
+      const hashLower = item.hash.toLowerCase();
+      const rawValHex = item.rawContract?.value;
+      let rawValDec = "0";
+      if (rawValHex !== undefined && rawValHex !== null && /^0x[0-9a-fA-F]+$/.test(rawValHex)) {
+        rawValDec = BigInt(rawValHex).toString(10);
+      }
+
+      if (item.category === "erc721") {
+        const contractAddr = item.rawContract?.address?.toLowerCase() ?? "";
+        const rawTokenId = item.erc721TokenId ?? item.tokenId ?? null;
+        if (
+          contractAddr === agentIdContractLower &&
+          toLower === address.toLowerCase() &&
+          rawTokenId !== null &&
+          tsSec > 0
+        ) {
+          let tokenIdDec: string | null = null;
+          try {
+            tokenIdDec = BigInt(rawTokenId).toString(10);
+          } catch {
+            tokenIdDec = null;
+          }
+          if (tokenIdDec !== null && (agentId === undefined || tokenIdDec === agentId)) {
+            if (agentIdMint === undefined || blockNumInt < agentIdMint.blockNumber) {
+              agentIdMint = {
+                blockNumber: blockNumInt,
+                mintedAtIso: new Date(tsSec * 1000).toISOString(),
+                txHash: hashLower,
+              };
+            }
+          }
+        }
+        continue;
+      }
+
+      if (item.category === "external") {
+        if (!normalByHash.has(hashLower)) {
+          normalByHash.set(hashLower, {
+            blockNumber: String(blockNumInt),
+            timeStamp: String(tsSec),
+            hash: hashLower,
+            from: fromLower,
+            to: toLower,
+            value: rawValDec,
+            input: "0x",
+            isError: "0",
+            txreceipt_status: "1",
+          });
+        }
+      } else if (item.category === "erc20") {
+        const contractAddr = item.rawContract?.address?.toLowerCase() ?? "";
+        if (!/^0x[0-9a-f]{40}$/.test(contractAddr)) {
+          continue;
+        }
+        const decHex = item.rawContract?.decimal;
+        const parsedDec =
+          decHex !== undefined && decHex !== null && /^0x[0-9a-fA-F]+$/.test(decHex)
+            ? Number.parseInt(decHex, 16)
+            : 18;
+        const tokenDecimal =
+          Number.isSafeInteger(parsedDec) && parsedDec >= 0 && parsedDec <= 36
+            ? String(parsedDec)
+            : "18";
+        const dedupKey = `${hashLower}:${contractAddr}:${fromLower}:${toLower}:${rawValDec}`;
+        if (!tokenByKey.has(dedupKey)) {
+          tokenByKey.set(dedupKey, {
+            blockNumber: String(blockNumInt),
+            timeStamp: String(tsSec),
+            hash: hashLower,
+            from: fromLower,
+            to: toLower,
+            value: rawValDec,
+            contractAddress: contractAddr,
+            tokenDecimal,
+          });
+        }
+      }
+    }
+
+    return {
+      normalResult: {
+        transactions: Array.from(normalByHash.values()),
+        truncated:
+          outbound.length >= MAX_ALCHEMY_TRANSFERS_PER_DIRECTION ||
+          inbound.length >= MAX_ALCHEMY_TRANSFERS_PER_DIRECTION,
+      },
+      tokenResult: {
+        transfers: Array.from(tokenByKey.values()),
+        truncated:
+          outbound.length >= MAX_ALCHEMY_TRANSFERS_PER_DIRECTION ||
+          inbound.length >= MAX_ALCHEMY_TRANSFERS_PER_DIRECTION,
+      },
+      ...(agentIdMint !== undefined ? { agentIdMint } : {}),
+    };
   }
 }

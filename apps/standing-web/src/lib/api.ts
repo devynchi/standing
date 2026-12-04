@@ -24,7 +24,7 @@ import type {
 import { encodeBase64Json } from "./format";
 
 export const DEFAULT_API_BASE_URL = "http://localhost:4000";
-const REQUEST_TIMEOUT_MS = 4500;
+const REQUEST_TIMEOUT_MS = 20000;
 
 export function getApiBaseUrl(): string {
   const configured = process.env.NEXT_PUBLIC_API_URL;
@@ -148,6 +148,7 @@ export interface DashboardResponse {
   mandatePublished?: boolean;
   mandateTitle?: string;
   mandateHash?: string;
+  standingRegistryAddress?: `0x${string}` | null;
   demoMode?: boolean;
 }
 
@@ -888,6 +889,10 @@ export async function getDashboard(
     mandatePublished: Boolean(mandate?.published ?? raw.mandatePublished),
     mandateTitle: mandate?.title,
     mandateHash: mandate?.mandateHash,
+    standingRegistryAddress:
+      typeof raw.standingRegistryAddress === "string"
+        ? (raw.standingRegistryAddress as `0x${string}`)
+        : null,
     demoMode: Boolean(res.demoMode || raw.isDemo || raw.demoMode),
   };
 

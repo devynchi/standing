@@ -50,6 +50,61 @@ export const DEFAULT_REGISTRY_CONFIRMATIONS = 3 as const;
 export const DEFAULT_MAX_BATCHES_PER_RUN = 20 as const;
 export const MAX_BATCHES_PER_RUN = 1000 as const;
 export const MAX_ISO_TIMESTAMP_SEC = 8_640_000_000_000 as const;
+export const MAX_RANGE_SPLIT_ATTEMPTS = 12 as const;
+
+const BLOCK_RANGE_ERROR_PATTERNS = [
+  "block range",
+  "limit exceeded",
+  "too many blocks",
+  "exceed maximum block",
+  "max block range",
+  "10 block range",
+  "free tier plan",
+  "query returned more than",
+  "log response size",
+  "response size exceeded",
+] as const;
+
+function collectErrorText(err: unknown): string {
+  const parts: string[] = [];
+  let current: unknown = err;
+  for (let depth = 0; depth < 4 && current !== null && current !== undefined; depth += 1) {
+    if (typeof current === "string") {
+      parts.push(current);
+      break;
+    }
+    if (typeof current === "object") {
+      const record = current as Record<string, unknown>;
+      if (typeof record["message"] === "string") {
+        parts.push(record["message"]);
+      }
+      if (typeof record["shortMessage"] === "string") {
+        parts.push(record["shortMessage"]);
+      }
+      if (typeof record["details"] === "string") {
+        parts.push(record["details"]);
+      }
+      current = record["cause"];
+    } else {
+      break;
+    }
+  }
+  return parts.join(" ").toLowerCase();
+}
+
+export function isBlockRangeLimitError(err: unknown): boolean {
+  const text = collectErrorText(err);
+  if (text.length === 0) {
+    return false;
+  }
+  for (let i = 0; i < BLOCK_RANGE_ERROR_PATTERNS.length; i += 1) {
+    const pattern = BLOCK_RANGE_ERROR_PATTERNS[i];
+    if (pattern !== undefined && text.includes(pattern)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 type SyncState =
   | "IDLE"
@@ -319,6 +374,7 @@ export class RegistryIndexer {
   private readonly startBlock: number;
   private readonly confirmations: number;
   private readonly maxBatchBlocks: number;
+  private currentBatchBlocks: number;
   private readonly maxBatchesPerRun: number;
   private readonly retryOptions: RetryOptions;
   private readonly nowFn: () => number;
@@ -367,6 +423,7 @@ export class RegistryIndexer {
     this.startBlock = startBlock;
     this.confirmations = confirmations;
     this.maxBatchBlocks = maxBatchBlocks;
+    this.currentBatchBlocks = maxBatchBlocks;
     this.maxBatchesPerRun = maxBatchesPerRun;
     this.retryOptions = normalizeRetryOptions(options.retryOptions);
     this.nowFn = options.nowFn ?? (() => Date.now());
@@ -480,25 +537,50 @@ export class RegistryIndexer {
           continue;
         }
 
-        const batchEnd = Math.min(
+        let batchEnd = Math.min(
           targetHead,
-          cursorBlock + this.maxBatchBlocks - 1
+          cursorBlock + this.currentBatchBlocks - 1
         );
-        const batchSpan = batchEnd - cursorBlock + 1;
-        assertPrecondition(
-          batchSpan >= 1 && batchSpan <= MAX_BATCH_BLOCKS,
-          "Registry scan batch exceeds MAX_BATCH_BLOCKS",
-          { batchSpan, bound: MAX_BATCH_BLOCKS }
-        );
+        let rawLogs: Awaited<ReturnType<PublicClient["getLogs"]>> = [];
+        let fetched = false;
 
-        const rawLogs = await retryWithBackoff(
-          () =>
-            this.publicClient.getLogs({
-              address: this.registryAddress,
-              fromBlock: BigInt(cursorBlock),
-              toBlock: BigInt(batchEnd),
-            }),
-          this.retryOptions
+        for (let attempt = 0; attempt < MAX_RANGE_SPLIT_ATTEMPTS; attempt += 1) {
+          const batchSpan = batchEnd - cursorBlock + 1;
+          assertPrecondition(
+            batchSpan >= 1 && batchSpan <= MAX_BATCH_BLOCKS,
+            "Registry scan batch exceeds MAX_BATCH_BLOCKS",
+            { batchSpan, bound: MAX_BATCH_BLOCKS }
+          );
+
+          try {
+            rawLogs = await retryWithBackoff(
+              () =>
+                this.publicClient.getLogs({
+                  address: this.registryAddress,
+                  fromBlock: BigInt(cursorBlock),
+                  toBlock: BigInt(batchEnd),
+                }),
+              {
+                ...this.retryOptions,
+                shouldRetry: (err) => !isBlockRangeLimitError(err),
+              }
+            );
+            fetched = true;
+            break;
+          } catch (err: unknown) {
+            if (!isBlockRangeLimitError(err) || batchSpan <= 1) {
+              throw err;
+            }
+            const nextSpan = Math.max(1, Math.floor(batchSpan / 2));
+            this.currentBatchBlocks = Math.min(this.currentBatchBlocks, nextSpan);
+            batchEnd = Math.min(targetHead, cursorBlock + nextSpan - 1);
+          }
+        }
+
+        assertPostcondition(
+          fetched,
+          "Adaptive eth_getLogs scan exhausted range split attempts",
+          { cursorBlock, batchEnd, currentBatchBlocks: this.currentBatchBlocks }
         );
 
         const parsedLogs = parseEventLogs({

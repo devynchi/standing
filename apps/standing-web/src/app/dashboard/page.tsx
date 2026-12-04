@@ -8,6 +8,7 @@ import {
   STANDING_EIP712_DOMAIN,
   STANDING_REGISTRY_ABI,
   canonicalizeJson,
+  computeAgentKey,
   computeProfileHash,
 } from "@standing/core/browser";
 import {
@@ -34,6 +35,7 @@ import {
   disconnectWallet,
   getWalletSnapshot,
   requestAccounts,
+  sendTransaction,
   signTypedDataV4,
   subscribeWalletState,
   walletKindLabel,
@@ -41,6 +43,7 @@ import {
 } from "@/lib/wallet";
 
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
+const TX_HASH_RE = /^0x[0-9a-fA-F]{64}$/;
 
 interface PreparedMandate {
   title: string;
@@ -54,10 +57,16 @@ interface PreparedMandate {
   prompt: string;
 }
 
-interface RegisteredFleetReceipt {
+interface PreparedFleetRegistration {
   name: string;
+  description: string;
+  capabilities: string[];
+  executorAddress?: `0x${string}`;
+  salt: `0x${string}`;
   agentKey: `0x${string}`;
   profileHash: `0x${string}`;
+  registryAddress: string;
+  calldata: `0x${string}`;
   payloadJson: string;
   prompt: string;
 }
@@ -116,12 +125,26 @@ function buildAgentRegisterPrompt(params: {
   profileHash: string;
   calldata: string;
   fleetName: string;
+  description: string;
+  capabilities: string[];
+  executorAddress?: `0x${string}`;
 }): string {
   const target = params.registryAddress || "<STANDING_REGISTRY_ADDRESS>";
+  const postBody = {
+    name: params.fleetName,
+    description: params.description,
+    capabilities: params.capabilities,
+    ...(params.executorAddress !== undefined
+      ? { executorAddress: params.executorAddress }
+      : {}),
+    salt: params.salt,
+    profileHash: params.profileHash,
+    registerTxHash: "<CONFIRMED_BSC_TX_HASH>",
+  };
   return [
-    `Broadcast StandingRegistry.registerAgent for fleet agent "${params.fleetName}" on BSC (Chain ID ${BSC_CHAIN_ID}) using my Binance Agentic Wallet (baw CLI).`,
+    `Register fleet agent "${params.fleetName}" on-chain via StandingRegistry.registerAgent on BSC (Chain ID ${BSC_CHAIN_ID}) using my Binance Agentic Wallet (baw CLI), then confirm it with Standing:`,
     "",
-    "Prerequisites: Developer Mode enabled in Binance App -> Agentic Wallet -> Settings -> Developer Mode, and BNB available for gas (do not use a relayer).",
+    "Prerequisites: Developer Mode enabled in Binance App -> Agentic Wallet -> Settings, and BNB available for gas (do not use a relayer).",
     "",
     "1. Run `baw contract-call preview` with:",
     `   chainId: ${BSC_CHAIN_ID}`,
@@ -131,8 +154,9 @@ function buildAgentRegisterPrompt(params: {
     `   agentId: ${params.agentId}`,
     `   salt: ${params.salt}`,
     `   profileHash: ${params.profileHash}`,
-    "3. Run `baw contract-call execute` to broadcast directly from my Agentic Wallet.",
-    `4. Optional: update the off-chain record with registerTxHash via POST ${params.apiBaseUrl}/v1/fleet/register.`,
+    "3. Run `baw contract-call execute` to broadcast directly from my Agentic Wallet and wait for the confirmed txHash.",
+    `4. Submit the confirmed txHash to POST ${params.apiBaseUrl}/v1/fleet/register with header "Authorization: Bearer <MY_STK_API_KEY>" and exact JSON body:`,
+    JSON.stringify(postBody, null, 2),
   ].join("\n");
 }
 
@@ -154,8 +178,9 @@ export default function DashboardPage() {
   const [fleetMessage, setFleetMessage] = useState<string | null>(null);
   const [fleetError, setFleetError] = useState<string | null>(null);
   const [fleetSubmitting, setFleetSubmitting] = useState(false);
-  const [lastRegisteredFleet, setLastRegisteredFleet] =
-    useState<RegisteredFleetReceipt | null>(null);
+  const [fleetTxHashInput, setFleetTxHashInput] = useState("");
+  const [preparedFleet, setPreparedFleet] =
+    useState<PreparedFleetRegistration | null>(null);
 
   const [mandateTitle, setMandateTitle] = useState("Scoped BSC Operational Mandate v1");
   const [mandateMaxPerJob, setMandateMaxPerJob] = useState("250");
@@ -359,7 +384,7 @@ export default function DashboardPage() {
     if (!dashboard) return;
     setFleetMessage(null);
     setFleetError(null);
-    setLastRegisteredFleet(null);
+    setPreparedFleet(null);
 
     const cleanName = fleetName.trim();
     if (!cleanName) {
@@ -374,7 +399,16 @@ export default function DashboardPage() {
     const normalizedExecutor =
       cleanExecutor.length > 0 ? (cleanExecutor.toLowerCase() as `0x${string}`) : undefined;
 
-    setFleetSubmitting(true);
+    const registryContract =
+      dashboard.standingRegistryAddress ??
+      (process.env.NEXT_PUBLIC_STANDING_REGISTRY_ADDRESS?.trim() || "");
+    if (!ADDRESS_RE.test(registryContract)) {
+      setFleetError(
+        "StandingRegistry contract address is not configured on the API. On-chain registration cannot proceed."
+      );
+      return;
+    }
+
     const salt = randomBytes32Hex();
     const capabilities = fleetCaps
       .split(",")
@@ -387,64 +421,120 @@ export default function DashboardPage() {
       ...(normalizedExecutor !== undefined ? { executorAddress: normalizedExecutor } : {}),
       version: "1",
     });
+    const agentKey = computeAgentKey(dashboard.agentId, dashboard.address, salt);
+    const calldata = encodeFunctionData({
+      abi: STANDING_REGISTRY_ABI,
+      functionName: "registerAgent",
+      args: [BigInt(dashboard.agentId), salt, profileHash],
+    });
 
-    const res = await registerFleetAgent(
-      {
-        name: cleanName,
+    setPreparedFleet({
+      name: cleanName,
+      description: fleetDesc.trim(),
+      capabilities,
+      ...(normalizedExecutor !== undefined ? { executorAddress: normalizedExecutor } : {}),
+      salt,
+      agentKey,
+      profileHash,
+      registryAddress: registryContract,
+      calldata,
+      payloadJson: JSON.stringify(
+        { to: registryContract, chainId: BSC_CHAIN_ID, data: calldata },
+        null,
+        2
+      ),
+      prompt: buildAgentRegisterPrompt({
+        apiBaseUrl,
+        registryAddress: registryContract,
+        agentId: dashboard.agentId,
+        salt,
+        profileHash,
+        calldata,
+        fleetName: cleanName,
         description: fleetDesc.trim(),
         capabilities,
         ...(normalizedExecutor !== undefined ? { executorAddress: normalizedExecutor } : {}),
-        salt,
-        profileHash,
+      }),
+    });
+    setFleetTxHashInput("");
+    setFleetMessage(
+      "On-chain calldata prepared (nothing saved to DB yet). Broadcast registerAgent on BSC, then verify the txHash below."
+    );
+  }
+
+  async function confirmPreparedFleetWithTxHash(txHash: `0x${string}`) {
+    if (!preparedFleet) return;
+    setFleetError(null);
+    setFleetMessage(null);
+    setFleetSubmitting(true);
+    const res = await registerFleetAgent(
+      {
+        name: preparedFleet.name,
+        description: preparedFleet.description,
+        capabilities: preparedFleet.capabilities,
+        ...(preparedFleet.executorAddress !== undefined
+          ? { executorAddress: preparedFleet.executorAddress }
+          : {}),
+        salt: preparedFleet.salt,
+        profileHash: preparedFleet.profileHash,
+        registerTxHash: txHash,
       },
       apiKey || null
     );
     setFleetSubmitting(false);
 
     if (!res.ok || !res.data) {
-      setFleetError(res.error?.message ?? "Failed to register fleet agent.");
+      setFleetError(res.error?.message ?? "On-chain transaction verification failed.");
       return;
     }
 
-    const registered = res.data.fleetAgent;
-    const onchainArgs = res.data.onchainCall?.args ?? {
-      agentId: registered.agentId,
-      salt: registered.salt,
-      profileHash: registered.profileHash,
-    };
-    const registryContract =
-      res.data.onchainCall?.contract ??
-      (process.env.NEXT_PUBLIC_STANDING_REGISTRY_ADDRESS?.trim() || "");
-    const data = encodeFunctionData({
-      abi: STANDING_REGISTRY_ABI,
-      functionName: "registerAgent",
-      args: [BigInt(onchainArgs.agentId), onchainArgs.salt, onchainArgs.profileHash],
-    });
-    const to = ADDRESS_RE.test(registryContract)
-      ? registryContract
-      : "<STANDING_REGISTRY_ADDRESS>";
-
-    setLastRegisteredFleet({
-      name: registered.name,
-      agentKey: registered.agentKey,
-      profileHash: registered.profileHash,
-      payloadJson: JSON.stringify({ to, chainId: BSC_CHAIN_ID, data }, null, 2),
-      prompt: buildAgentRegisterPrompt({
-        apiBaseUrl,
-        registryAddress: registryContract,
-        agentId: onchainArgs.agentId,
-        salt: onchainArgs.salt,
-        profileHash: onchainArgs.profileHash,
-        calldata: data,
-        fleetName: registered.name,
-      }),
-    });
-
+    setPreparedFleet(null);
+    setFleetTxHashInput("");
     setFleetName("");
     setFleetDesc("");
     setFleetExecutor("");
-    setFleetMessage("Fleet agent registered. Broadcast registerAgent on BSC to anchor on-chain.");
+    setFleetMessage(
+      `Verified on-chain AgentRegistered tx ${truncateHex(txHash, 10, 8)} and saved fleet agent.`
+    );
     await loadDashboard();
+  }
+
+  async function handleConfirmFleetTxSubmit(e: FormEvent) {
+    e.preventDefault();
+    const trimmed = fleetTxHashInput.trim();
+    if (!TX_HASH_RE.test(trimmed)) {
+      setFleetError("Enter a valid 66-character BSC transaction hash (0x...).");
+      return;
+    }
+    await confirmPreparedFleetWithTxHash(trimmed.toLowerCase() as `0x${string}`);
+  }
+
+  async function handleBroadcastFleetWithWallet() {
+    if (!dashboard || !preparedFleet) return;
+    setFleetError(null);
+    setFleetMessage(null);
+    setFleetSubmitting(true);
+    try {
+      const account = await requestAccounts();
+      if (account.toLowerCase() !== dashboard.address.toLowerCase()) {
+        throw new Error(
+          `Connected wallet (${truncateHex(account)}) does not match your Agent ID principal (${truncateHex(dashboard.address)}).`
+        );
+      }
+      const txHash = await sendTransaction({
+        from: account,
+        to: preparedFleet.registryAddress as `0x${string}`,
+        data: preparedFleet.calldata,
+      });
+      setFleetTxHashInput(txHash);
+      setFleetSubmitting(false);
+      await confirmPreparedFleetWithTxHash(txHash);
+    } catch (err) {
+      setFleetSubmitting(false);
+      setFleetError(
+        err instanceof Error ? err.message : "On-chain registerAgent broadcast failed."
+      );
+    }
   }
 
   async function handleSignAndPublishMandate() {
@@ -556,7 +646,7 @@ export default function DashboardPage() {
         <h1 className="page-title">Owner Dashboard</h1>
         <p className="page-subtitle">
           Monitor your live Standing credit score, complete score-improvement checklist items,
-          manage fleet agents, publish EIP-712 scoped mandates, and track watchlist alerts.
+          manage fleet agents, publish EIP-712 scoped mandates, and monitor watchlist thresholds.
         </p>
       </div>
 
@@ -802,22 +892,22 @@ export default function DashboardPage() {
                   </div>
                 )}
                 <button type="submit" className="btn btn-primary btn-sm" disabled={fleetSubmitting}>
-                  {fleetSubmitting ? "Registering..." : "Add Fleet Agent"}
+                  Prepare On-Chain Registration
                 </button>
               </form>
 
-              {lastRegisteredFleet && (
-                <div className="kv-item stack-sm" aria-label="Registered fleet on-chain calldata">
+              {preparedFleet && (
+                <div className="kv-item stack-md" aria-label="Prepared fleet on-chain registration">
                   <div className="row-between">
                     <span className="kv-label" style={{ margin: 0 }}>
-                      On-Chain Anchor Calldata · {lastRegisteredFleet.name}
+                      Step 2 · Broadcast &amp; Verify On-Chain · {preparedFleet.name}
                     </span>
                     <div className="row-gap">
                       <button
                         type="button"
                         className="btn btn-sm"
                         onClick={() =>
-                          copyToClipboard("dash-fleet-calldata", lastRegisteredFleet.payloadJson)
+                          copyToClipboard("dash-fleet-calldata", preparedFleet.payloadJson)
                         }
                       >
                         {copiedId === "dash-fleet-calldata" ? "Copied Calldata" : "Copy Calldata"}
@@ -826,7 +916,7 @@ export default function DashboardPage() {
                         type="button"
                         className="btn btn-sm btn-primary"
                         onClick={() =>
-                          copyToClipboard("dash-fleet-prompt", lastRegisteredFleet.prompt)
+                          copyToClipboard("dash-fleet-prompt", preparedFleet.prompt)
                         }
                       >
                         {copiedId === "dash-fleet-prompt"
@@ -836,12 +926,46 @@ export default function DashboardPage() {
                     </div>
                   </div>
                   <div className="mono" style={{ fontSize: "0.75rem", color: "var(--ink-secondary)" }}>
-                    agentKey: {lastRegisteredFleet.agentKey}
+                    agentKey: {preparedFleet.agentKey}
                   </div>
                   <div className="mono" style={{ fontSize: "0.75rem", color: "var(--ink-secondary)" }}>
-                    profileHash: {lastRegisteredFleet.profileHash}
+                    profileHash: {preparedFleet.profileHash}
                   </div>
-                  <pre className="code-block">{lastRegisteredFleet.payloadJson}</pre>
+                  <pre className="code-block">{preparedFleet.payloadJson}</pre>
+
+                  <form onSubmit={handleConfirmFleetTxSubmit} className="stack-sm">
+                    <label htmlFor="dash-fleet-txhash" className="field-label">
+                      Confirmed BSC Transaction Hash (0x...) from baw / Agentic Wallet
+                    </label>
+                    <div className="row-gap">
+                      <input
+                        id="dash-fleet-txhash"
+                        className="input mono"
+                        type="text"
+                        placeholder="0x..."
+                        value={fleetTxHashInput}
+                        onChange={(e) => setFleetTxHashInput(e.target.value)}
+                      />
+                      <button
+                        type="submit"
+                        className="btn btn-primary btn-sm"
+                        disabled={fleetSubmitting}
+                      >
+                        {fleetSubmitting ? "Verifying..." : "Verify On-Chain & Save"}
+                      </button>
+                    </div>
+                  </form>
+
+                  <div className="row-gap">
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={handleBroadcastFleetWithWallet}
+                      disabled={fleetSubmitting}
+                    >
+                      {fleetSubmitting ? "Broadcasting..." : "Or Broadcast & Confirm with Browser Wallet"}
+                    </button>
+                  </div>
                 </div>
               )}
             </section>
@@ -1133,15 +1257,15 @@ export default function DashboardPage() {
             </section>
           </div>
 
-          <section className="card" aria-label="Watchlist alerts">
+          <section className="card" aria-label="Watchlist thresholds">
             <div className="card-header">
-              <h2 className="card-title">Watchlist Alerts</h2>
+              <h2 className="card-title">Watchlist Thresholds</h2>
               <span className="pill">{dashboard.watchlist.length} watched agents</span>
             </div>
 
             {dashboard.watchlist.length === 0 ? (
               <p style={{ margin: 0, color: "var(--ink-muted)", fontSize: "0.88rem" }}>
-                No watched agents yet. Visit any agent profile to subscribe to score-drop alerts.
+                No watched agents yet. Visit any agent profile to monitor score drops in this dashboard.
               </p>
             ) : (
               <div className="table-wrap">

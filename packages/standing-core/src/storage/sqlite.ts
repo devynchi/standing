@@ -1211,13 +1211,14 @@ export class SqliteStorageAdapter implements StorageAdapter {
     this.db
       .prepare(`
         UPDATE reports
-        SET anchor_contract = ?, anchor_tx_hash = ?, anchor_block_number = ?, anchor_agent_key = ?
+        SET anchor_contract = ?, anchor_tx_hash = ?, anchor_block_number = ?, anchor_agent_key = ?, agent_key = COALESCE(agent_key, ?)
         WHERE id = ?
       `)
       .run(
         anchor.contract.toLowerCase(),
         anchor.txHash.toLowerCase(),
         anchor.blockNumber,
+        anchor.agentKey.toLowerCase(),
         anchor.agentKey.toLowerCase(),
         reportId
       );
@@ -1229,19 +1230,21 @@ export class SqliteStorageAdapter implements StorageAdapter {
     anchor: OnchainAnchor
   ): boolean {
     const normalizedHash = normalizeReportHash(reportHash);
+    const normalizedKey = agentKey.toLowerCase();
     const result = this.db
       .prepare(`
         UPDATE reports
-        SET anchor_contract = ?, anchor_tx_hash = ?, anchor_block_number = ?, anchor_agent_key = ?
-        WHERE agent_key = ? AND report_hash = ?
+        SET anchor_contract = ?, anchor_tx_hash = ?, anchor_block_number = ?, anchor_agent_key = ?, agent_key = COALESCE(agent_key, ?)
+        WHERE report_hash = ? AND (agent_key = ? OR agent_key IS NULL)
       `)
       .run(
         anchor.contract.toLowerCase(),
         anchor.txHash.toLowerCase(),
         anchor.blockNumber,
         anchor.agentKey.toLowerCase(),
-        agentKey.toLowerCase(),
-        normalizedHash
+        normalizedKey,
+        normalizedHash,
+        normalizedKey
       );
     return Number(result.changes) > 0;
   }
