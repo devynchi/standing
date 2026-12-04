@@ -75,28 +75,28 @@ Example `/score` response:
 
 ```mermaid
 flowchart LR
-  subgraph IN["1. BSC Mainnet Inputs"]
-    AID["Binance Agent ID\nERC-721 Soulbound"]
-    HIST["Public BSC History\nTxs & Stablecoin Flows"]
-    EVENTS["StandingRegistry Logs\nSplit-RPC Event Sync"]
+  subgraph IN["BSC Mainnet Inputs"]
+    AID["Binance Agent ID (ERC-721)"]
+    HIST["Public BSC History"]
+    EVENTS["StandingRegistry Logs"]
   end
 
-  subgraph ENGINE["2. Standing Engine"]
-    IDX["Indexer & Verifier\nLive balanceOf / ownerOf"]
-    SCORE["Scoring Engine v0\nDeterministic 300-850"]
-    SIGN["Ed25519 Signer\nRFC 8785 JCS + JWKS"]
+  subgraph ENGINE["Standing Engine"]
+    IDX["Indexer & Verifier"]
+    SCORE["Scoring Engine v0 (300-850)"]
+    SIGN["Ed25519 Signer (JCS + JWKS)"]
   end
 
-  subgraph STATE["3. Signed & Anchored State"]
-    DB["SQLite WAL Store\nReports & Checkpoints"]
-    ANCHOR["StandingRegistry (BSC)\nAnchored Report Hashes"]
+  subgraph STATE["Signed & Anchored State"]
+    DB["SQLite WAL Store"]
+    ANCHOR["StandingRegistry (BSC)"]
   end
 
-  subgraph OUT["4. Consumer Interfaces"]
-    REST["REST API & x402\n27 Routes, 0.25 USDT"]
-    MCP["Streamable HTTP MCP\n6 Agent Tools"]
-    WEB["Web Terminal\nNext.js + Offline Verify"]
-    SOL["On-Chain Consumers\nisFresh / getFreshReport"]
+  subgraph OUT["Consumer Interfaces"]
+    REST["REST API & x402 (27 Routes)"]
+    MCP["Streamable HTTP MCP (6 Tools)"]
+    WEB["Web Terminal (Next.js)"]
+    SOL["On-Chain Reads (isFresh)"]
   end
 
   AID --> IDX
@@ -117,10 +117,10 @@ flowchart LR
 ```mermaid
 sequenceDiagram
   autonumber
-  participant Buyer as "Buyer / AI Agent"
-  participant API as "Standing API"
-  participant USDT as "BSC USDT (Chain 56)"
-  participant Reg as "StandingRegistry"
+  participant Buyer as Buyer / AI Agent
+  participant API as Standing API
+  participant USDT as BSC USDT (Chain 56)
+  participant Reg as StandingRegistry
 
   Buyer->>API: GET /v1/agents/:agentId/report
   API-->>Buyer: 402 Payment Required (resource + extra.reportId)
@@ -131,7 +131,7 @@ sequenceDiagram
   API-->>Buyer: 200 OK (Ed25519-signed standing.report.v1)
   opt Optional On-Chain Counterparty Check
     Buyer->>Reg: recordCheck(agentKey, reportHash)
-    Buyer->>API: POST /v1/reports/:reportId/check { txHash, agentKey }
+    Buyer->>API: POST /v1/reports/:reportId/check (txHash, agentKey)
   end
 ```
 
