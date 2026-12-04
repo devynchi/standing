@@ -532,3 +532,35 @@ export function buildCanonicalScoringEvidence(params: {
     authoritySignals,
   };
 }
+
+export function extractAgentNameFromTokenUri(
+  tokenUri: string | null
+): string | undefined {
+  if (tokenUri === null) {
+    return undefined;
+  }
+  const trimmed = tokenUri.trim();
+  if (trimmed.length === 0 || trimmed.length > 512) {
+    return undefined;
+  }
+  if (trimmed.startsWith("standing-demo://")) {
+    const rest = trimmed.slice("standing-demo://".length).split("?")[0];
+    if (rest !== undefined && rest.length > 0) {
+      return rest;
+    }
+    return undefined;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    const match = /\/metadata\/([a-z0-9][a-z0-9.-]{0,62})\.json$/i.exec(
+      parsed.pathname
+    );
+    const rawLabel = match?.[1]?.toLowerCase();
+    if (rawLabel === undefined || rawLabel.length === 0) {
+      return undefined;
+    }
+    return rawLabel.endsWith(".ai") ? rawLabel : `${rawLabel}.ai`;
+  } catch {
+    return undefined;
+  }
+}

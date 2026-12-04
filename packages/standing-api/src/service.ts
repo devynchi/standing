@@ -44,6 +44,7 @@ import {
   computeProfileHash,
   daysBetweenIso,
   evaluateStandingScore,
+  extractAgentNameFromTokenUri,
   extractAuthorityAuditSignals,
   generateApiKey,
   generateId,
@@ -557,14 +558,12 @@ function extractAgentNameFromAgent(
   latestReport: ReportV1 | null,
   fleetAgents: readonly FleetAgentRecord[]
 ): string | undefined {
+  const tokenUriName = extractAgentNameFromTokenUri(agent.tokenUri);
+  if (tokenUriName !== undefined) {
+    return tokenUriName;
+  }
   if (latestReport?.subject.agentName !== undefined) {
     return latestReport.subject.agentName;
-  }
-  if (agent.tokenUri !== null && agent.tokenUri.startsWith("standing-demo://")) {
-    const rest = agent.tokenUri.slice("standing-demo://".length).split("?")[0];
-    if (rest !== undefined && rest.length > 0) {
-      return rest;
-    }
   }
   const firstFleet = fleetAgents[0];
   if (firstFleet !== undefined) {
@@ -744,6 +743,16 @@ export class StandingService {
       if (entry === undefined) {
         continue;
       }
+      const tokenUriName = extractAgentNameFromTokenUri(
+        entry.agent.tokenUri
+      )?.toLowerCase();
+      if (
+        tokenUriName !== undefined &&
+        (tokenUriName === needle ||
+          (tokenUriName.endsWith(".ai") && tokenUriName.slice(0, -3) === needle))
+      ) {
+        return entry.agent;
+      }
       const reportName = entry.latestReport?.subject.agentName?.toLowerCase();
       if (reportName === needle) {
         return entry.agent;
@@ -753,6 +762,13 @@ export class StandingService {
         entry.agent.tokenUri.toLowerCase() === `standing-demo://${needle}`
       ) {
         return entry.agent;
+      }
+      const fleetAgents = this.storage.listFleetAgentsByAgentId(entry.agent.agentId);
+      for (let j = 0; j < fleetAgents.length; j += 1) {
+        const fleet = fleetAgents[j];
+        if (fleet !== undefined && fleet.name.toLowerCase() === needle) {
+          return entry.agent;
+        }
       }
     }
     return null;
@@ -801,7 +817,19 @@ export class StandingService {
         const matchesAddr = entry.agent.address.toLowerCase().includes(searchTerm);
         const matchesName =
           agentName !== undefined && agentName.toLowerCase().includes(searchTerm);
-        if (!matchesId && !matchesAddr && !matchesName) {
+        const matchesTokenUri =
+          entry.agent.tokenUri !== null &&
+          entry.agent.tokenUri.toLowerCase().includes(searchTerm);
+        const matchesFleet = fleetAgents.some((fleet) =>
+          fleet.name.toLowerCase().includes(searchTerm)
+        );
+        if (
+          !matchesId &&
+          !matchesAddr &&
+          !matchesName &&
+          !matchesTokenUri &&
+          !matchesFleet
+        ) {
           continue;
         }
       }
@@ -1177,7 +1205,9 @@ export class StandingService {
         nowMs - issuedMs < REPORT_CACHE_MS &&
         nowMs < expiresMs
       ) {
-        return toFreeScoreSummary(existing);
+        const cachedFleetAgents = this.storage.listFleetAgentsByAgentId(agent.agentId);
+        const cachedName = extractAgentNameFromAgent(agent, existing, cachedFleetAgents);
+        return toFreeScoreSummary(existing, cachedName);
       }
     }
 

@@ -12,6 +12,7 @@ import {
   assertPrecondition,
   buildCanonicalScoringEvidence,
   evaluateStandingScore,
+  extractAgentNameFromTokenUri,
   generateId,
   isStandingError,
   signReport,
@@ -219,13 +220,16 @@ export function recomputeAllAgents(
               (Number.isFinite(nowMs) ? nowMs : Date.now()) +
                 REPORT_TTL_SECONDS * 1000
             ).toISOString();
+            const resolvedAgentName =
+              extractAgentNameFromTokenUri(entry.agent.tokenUri) ??
+              existingReport?.subject.agentName;
             const unsignedReport: UnsignedReportV1 = {
               version: STANDING_REPORT_VERSION,
               reportId: generateId("rpt"),
               subject: {
                 agentId: entry.agent.agentId,
                 address: entry.agent.address,
-                ...(existingReport?.subject.agentName !== undefined ? { agentName: existingReport.subject.agentName } : {}),
+                ...(resolvedAgentName !== undefined ? { agentName: resolvedAgentName } : {}),
               },
               issuedAt,
               expiresAt,
