@@ -99,6 +99,19 @@ importers:
         specifier: ^5.8.3
         version: 5.9.3
 
+  packages/standing-guard:
+    dependencies:
+      '@standing/core':
+        specifier: workspace:*
+        version: link:../standing-core
+    devDependencies:
+      '@types/node':
+        specifier: ^24.0.0
+        version: 24.19.4
+      typescript:
+        specifier: ^5.8.3
+        version: 5.9.3
+
   packages/standing-indexer:
     dependencies:
       '@standing/core':

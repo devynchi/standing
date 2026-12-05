@@ -27,6 +27,7 @@ import {
   SCORE_WEIGHTS,
   STALE_DATA_CONFIDENCE_PENALTY,
   STALE_DATA_DAYS,
+  STANDING_POLICY_VERSION,
   STANDING_PREFLIGHT_VERSION,
   STANDING_REPORT_VERSION,
   SUBSCORE_MAX,
@@ -51,6 +52,7 @@ import {
   daysBetweenIso,
   decidePreflight,
   evaluateStandingScore,
+  evaluateWalletPolicy,
   extractSignableReportPayload,
   generateEd25519KeyPair,
   gradeForScore,
@@ -1418,6 +1420,169 @@ export async function runSimulation(
         creditSummary.aggregateMonthlyUsd <= monthlyUsd,
       `fleet=${creditSummary.fleetCount} aggMonthly=${creditSummary.aggregateMonthlyUsd} principalMonthly=${monthlyUsd}`
     );
+
+    const signedReceipt = {
+      ...receiptBody,
+      signature: receiptEnvelope.signature,
+    };
+    const basePolicy = {
+      version: STANDING_POLICY_VERSION,
+      policyId: "sim-policy-1",
+      maxTxUsd: Math.max(10, perJobUsd * 2),
+      minConfidence: 40,
+      allowedPurposes: ["data_purchase"],
+      blockedAddresses: [] as EthereumAddress[],
+      requireMandateMatch: false,
+      maxReceiptAgeSeconds: PREFLIGHT_RECEIPT_TTL_SECONDS,
+      allowedChainIds: [BSC_CHAIN_ID],
+    };
+
+    if (
+      baseDecision.decision !== "deny" &&
+      baseDecision.approvedUsd > 0 &&
+      report.confidence >= 40
+    ) {
+      const validPolicyRes = evaluateWalletPolicy({
+        policy: basePolicy,
+        intent: {
+          to: report.subject.address,
+          amountUsd: baseDecision.approvedUsd,
+          purpose: "data_purchase",
+          chainId: BSC_CHAIN_ID,
+          asset: BSC_USDT_CONTRACT.toLowerCase() as EthereumAddress,
+        },
+        receipt: signedReceipt,
+        keysSource: keyRing,
+        nowMs: verifyAtMs,
+      });
+      check(
+        "INV16_POLICY_APPROVES_VALID_INTENT",
+        validPolicyRes.allowed === true &&
+          validPolicyRes.decision === "approve" &&
+          validPolicyRes.approvedUsd === baseDecision.approvedUsd,
+        `reason=${validPolicyRes.reason} approved=${validPolicyRes.approvedUsd}`
+      );
+    }
+
+    const tamperedPolicyRes = evaluateWalletPolicy({
+      policy: basePolicy,
+      intent: {
+        to: report.subject.address,
+        amountUsd: Math.min(1, basePolicy.maxTxUsd),
+        purpose: "data_purchase",
+        chainId: BSC_CHAIN_ID,
+        asset: BSC_USDT_CONTRACT.toLowerCase() as EthereumAddress,
+      },
+      receipt: {
+        ...tamperedReceiptBody,
+        signature: receiptEnvelope.signature,
+      },
+      keysSource: keyRing,
+      nowMs: verifyAtMs,
+    });
+    check(
+      "INV16_POLICY_DENIES_INVALID_RECEIPT",
+      tamperedPolicyRes.allowed === false &&
+        tamperedPolicyRes.approvedUsd === 0 &&
+        tamperedPolicyRes.reason === "INVALID_RECEIPT_SIGNATURE",
+      `reason=${tamperedPolicyRes.reason}`
+    );
+
+    const expiredPolicyRes = evaluateWalletPolicy({
+      policy: basePolicy,
+      intent: {
+        to: report.subject.address,
+        amountUsd: Math.min(1, basePolicy.maxTxUsd),
+        purpose: "data_purchase",
+        chainId: BSC_CHAIN_ID,
+        asset: BSC_USDT_CONTRACT.toLowerCase() as EthereumAddress,
+      },
+      receipt: signedReceipt,
+      keysSource: keyRing,
+      nowMs: Date.parse(signedReceipt.expiresAt) + 1_000,
+    });
+    check(
+      "INV16_POLICY_DENIES_EXPIRED_RECEIPT",
+      expiredPolicyRes.allowed === false &&
+        expiredPolicyRes.approvedUsd === 0 &&
+        expiredPolicyRes.reason === "RECEIPT_EXPIRED",
+      `reason=${expiredPolicyRes.reason}`
+    );
+
+    const wrongRecipient: EthereumAddress =
+      report.subject.address === "0x0000000000000000000000000000000000000001"
+        ? "0x0000000000000000000000000000000000000002"
+        : "0x0000000000000000000000000000000000000001";
+    const mismatchPolicyRes = evaluateWalletPolicy({
+      policy: basePolicy,
+      intent: {
+        to: wrongRecipient,
+        amountUsd: Math.min(1, basePolicy.maxTxUsd),
+        purpose: "data_purchase",
+        chainId: BSC_CHAIN_ID,
+        asset: BSC_USDT_CONTRACT.toLowerCase() as EthereumAddress,
+      },
+      receipt: signedReceipt,
+      keysSource: keyRing,
+      nowMs: verifyAtMs,
+    });
+    check(
+      "INV16_POLICY_DENIES_RECIPIENT_MISMATCH",
+      mismatchPolicyRes.allowed === false &&
+        mismatchPolicyRes.approvedUsd === 0 &&
+        mismatchPolicyRes.reason === "RECIPIENT_MISMATCH",
+      `reason=${mismatchPolicyRes.reason}`
+    );
+
+    const overApprovedAmount = baseDecision.approvedUsd + 1;
+    const overApprovedPolicyRes = evaluateWalletPolicy({
+      policy: {
+        ...basePolicy,
+        maxTxUsd: Math.max(basePolicy.maxTxUsd, overApprovedAmount + 10),
+      },
+      intent: {
+        to: report.subject.address,
+        amountUsd: overApprovedAmount,
+        purpose: "data_purchase",
+        chainId: BSC_CHAIN_ID,
+        asset: BSC_USDT_CONTRACT.toLowerCase() as EthereumAddress,
+      },
+      receipt: signedReceipt,
+      keysSource: keyRing,
+      nowMs: verifyAtMs,
+    });
+    check(
+      "INV16_POLICY_DENIES_AMOUNT_ABOVE_APPROVED",
+      overApprovedPolicyRes.allowed === false &&
+        overApprovedPolicyRes.approvedUsd === 0,
+      `reason=${overApprovedPolicyRes.reason}`
+    );
+
+    if (baseDecision.decision !== "deny" && report.confidence < 100) {
+      const lowConfPolicyRes = evaluateWalletPolicy({
+        policy: {
+          ...basePolicy,
+          minConfidence: report.confidence + 1,
+        },
+        intent: {
+          to: report.subject.address,
+          amountUsd: Math.min(baseDecision.approvedUsd, basePolicy.maxTxUsd),
+          purpose: "data_purchase",
+          chainId: BSC_CHAIN_ID,
+          asset: BSC_USDT_CONTRACT.toLowerCase() as EthereumAddress,
+        },
+        receipt: signedReceipt,
+        keysSource: keyRing,
+        nowMs: verifyAtMs,
+      });
+      check(
+        "INV16_POLICY_DENIES_LOW_CONFIDENCE",
+        lowConfPolicyRes.allowed === false &&
+          lowConfPolicyRes.approvedUsd === 0 &&
+          lowConfPolicyRes.reason === "INSUFFICIENT_CONFIDENCE",
+        `reason=${lowConfPolicyRes.reason}`
+      );
+    }
   };
 
   const verifyX402Tx = (

@@ -10,6 +10,7 @@ export * from "./signing.js";
 export * from "./preflight.js";
 export * from "./principal-credit.js";
 export * from "./credential.js";
+export * from "./policy.js";
 export * from "./eip712.js";
 export * from "./contracts.js";
 export * from "./storage/adapter.js";

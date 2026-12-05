@@ -9,6 +9,7 @@ COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
 COPY packages/standing-core/package.json packages/standing-core/tsconfig.json packages/standing-core/
 COPY packages/standing-indexer/package.json packages/standing-indexer/tsconfig.json packages/standing-indexer/
 COPY packages/standing-api/package.json packages/standing-api/tsconfig.json packages/standing-api/
+COPY packages/standing-guard/package.json packages/standing-guard/tsconfig.json packages/standing-guard/
 COPY packages/standing-sim/package.json packages/standing-sim/tsconfig.json packages/standing-sim/
 COPY apps/standing-web/package.json apps/standing-web/tsconfig.json apps/standing-web/
 RUN pnpm install --frozen-lockfile

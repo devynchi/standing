@@ -16,6 +16,8 @@ import {
   AgentIdSchema,
   BINANCE_AGENT_ID_ABI,
   BINANCE_AGENT_ID_CONTRACT,
+  BSC_CHAIN_ID,
+  BSC_USDT_CONTRACT,
   Bytes32Schema,
   CLAIM_NONCE_TTL_SECONDS,
   ClaimNonceRequestSchema,
@@ -38,8 +40,10 @@ import {
   STANDING_PREFLIGHT_VERSION,
   STANDING_REGISTRY_ABI,
   STANDING_REPORT_VERSION,
+  STANDING_SERVICE_DESCRIPTOR_VERSION,
   StandingCredentialSchema,
   StandingError,
+  StandingServiceDescriptorSchema,
   TxHashSchema,
   ZERO_ADDRESS,
   aggregatePrincipalCredit,
@@ -57,6 +61,7 @@ import {
   daysBetweenIso,
   decidePreflight,
   evaluateStandingScore,
+  evaluateWalletPolicy,
   extractAgentNameFromTokenUri,
   extractAuthorityAuditSignals,
   generateApiKey,
@@ -102,12 +107,14 @@ import {
   type ScoringEvidenceInput,
   type StandingCredential,
   type StandingKeysDocument,
+  type StandingServiceDescriptor,
   type StatsProof,
   type StorageAdapter,
   type Subscores,
   type SybilPaymentSample,
   type TxHash,
   type UnsignedReportV1,
+  type WalletPolicyResult,
   type WalletStats,
   type WatchEntry,
   type X402Challenge,
@@ -662,6 +669,104 @@ export class StandingService {
 
   public getWellKnownKeys(nowIso?: string): StandingKeysDocument {
     return this.keyRing.toWellKnownDocument(nowIso);
+  }
+
+  public getServiceDescriptor(nowIso?: string): StandingServiceDescriptor {
+    const baseUrl = this.config.publicBaseUrl.replace(/\/+$/, "");
+    const candidate = {
+      version: STANDING_SERVICE_DESCRIPTOR_VERSION,
+      name: "Standing",
+      description:
+        "Agent ID-native credit bureau: scores, exposure limits, wallet policies, and signed decisions for agent-to-agent commerce.",
+      updatedAt: nowIso ?? new Date().toISOString(),
+      chains: [BSC_CHAIN_ID],
+      api: {
+        baseUrl,
+        preflight: "/v1/preflight",
+        preflightVerify: "/v1/preflight/verify",
+        credential: "/v1/credential/{agentId}",
+        credentialVerify: "/v1/credential/verify",
+        policyEvaluate: "/v1/policy/evaluate",
+        score: "/v1/agents/{agentId}/score",
+        report: "/v1/agents/{agentId}/report",
+        reportById: "/v1/reports/{reportId}",
+        stats: "/v1/stats",
+        principalCredit: "/v1/principals/{address}/credit",
+        mcp: "/mcp",
+        keys: "/.well-known/standing-keys.json",
+        llms: "/llms.txt",
+      },
+      pricing: {
+        reportUsdtUnits: this.config.reportPriceUsdtUnits,
+        asset: BSC_USDT_CONTRACT.toLowerCase(),
+        payTo: this.config.treasuryAddress.toLowerCase(),
+      },
+      registry: {
+        address:
+          this.config.standingRegistryAddress !== null
+            ? this.config.standingRegistryAddress.toLowerCase()
+            : null,
+        chainId: BSC_CHAIN_ID,
+      },
+      auth: {
+        reads: "none",
+        writes: "session_or_api_key",
+        paid: "x402",
+      },
+    };
+    const parsed = StandingServiceDescriptorSchema.parse(candidate);
+    assertPostcondition(
+      parsed.version === STANDING_SERVICE_DESCRIPTOR_VERSION,
+      "Invalid service descriptor version"
+    );
+    return parsed;
+  }
+
+  public getLlmsTxt(): string {
+    const base = this.config.publicBaseUrl.replace(/\/+$/, "");
+    const lines = [
+      "Standing — Agent ID-Native Credit Bureau (BSC Mainnet, chainId 56)",
+      "",
+      "Standing verifies non-transferable Binance Agent IDs on BNB Smart Chain, computes deterministic 300-850 credit scores (AAA-CCC) with USD exposure limits, issues Ed25519-signed preflight receipts and compact AgentCard credentials, evaluates wallet spending policies (standing.policy.v1), and anchors report hashes on-chain.",
+      "",
+      "Endpoints:",
+      `- Preflight decision + 5m signed receipt (free): curl -s -X POST ${base}/v1/preflight -H 'Content-Type: application/json' -d '{"agentId":"<id>","amountUsd":50,"purpose":"data_purchase"}'`,
+      `- Verify preflight receipt (free): curl -s -X POST ${base}/v1/preflight/verify -H 'Content-Type: application/json' -d @receipt.json`,
+      `- Evaluate wallet policy (free): curl -s -X POST ${base}/v1/policy/evaluate -H 'Content-Type: application/json' -d '{"policy":{...},"intent":{...},"receipt":{...}}'`,
+      `- Compact <2KB AgentCard credential (free): curl -s ${base}/v1/credential/<agentId>`,
+      `- Principal-bounded fleet credit (free): curl -s ${base}/v1/principals/<address>/credit`,
+      `- Remote MCP server (7 tools including standing_guard): POST ${base}/mcp`,
+      "",
+      "Pricing: Preflight decisions, compact credentials, policy evaluation, and score lookups are free. Full forensic standing.report.v1 reports (subscores, evidence[], on-chain recordCheck) cost 0.25 USDT on BSC via x402.",
+      "",
+      `Discovery: ${base}/.well-known/standing.json`,
+      `Public Keys (Ed25519 JWKS): ${base}/.well-known/standing-keys.json`,
+      `Methodology: ${base}/v1/methodology`,
+      "",
+    ];
+    const text = lines.join("\n");
+    assertPostcondition(
+      Buffer.byteLength(text, "utf8") < 4096,
+      "llms.txt exceeds 4KB limit"
+    );
+    return text;
+  }
+
+  public evaluatePolicy(
+    rawInput: unknown,
+    nowMs: number = Date.now()
+  ): WalletPolicyResult {
+    const body =
+      typeof rawInput === "object" && rawInput !== null
+        ? (rawInput as Record<string, unknown>)
+        : {};
+    return evaluateWalletPolicy({
+      policy: body["policy"],
+      intent: body["intent"],
+      receipt: body["receipt"],
+      keysSource: this.keyRing,
+      nowMs,
+    });
   }
 
   public getMethodology(): MethodologySpec {

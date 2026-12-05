@@ -357,6 +357,22 @@ async function handleRequest(
       return;
     }
 
+    if (method === "GET" && pathname === "/.well-known/standing.json") {
+      res.setHeader("Cache-Control", "public, max-age=300");
+      sendJson(res, 200, service.getServiceDescriptor());
+      return;
+    }
+
+    if (method === "GET" && pathname === "/llms.txt") {
+      const text = service.getLlmsTxt();
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "text/plain; charset=utf-8");
+      res.setHeader("Cache-Control", "public, max-age=300");
+      res.setHeader("Content-Length", Buffer.byteLength(text, "utf8"));
+      res.end(text);
+      return;
+    }
+
     if (method === "GET" && pathname === "/v1/methodology") {
       sendJson(res, 200, service.getMethodology());
       return;
@@ -376,6 +392,12 @@ async function handleRequest(
     if (method === "POST" && pathname === "/v1/preflight/verify") {
       const body = await readJsonBody(req);
       sendJson(res, 200, service.verifyPreflightReceipt(body));
+      return;
+    }
+
+    if (method === "POST" && pathname === "/v1/policy/evaluate") {
+      const body = await readJsonBody(req);
+      sendJson(res, 200, service.evaluatePolicy(body));
       return;
     }
 

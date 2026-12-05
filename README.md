@@ -2,7 +2,7 @@
 
 **Identity you can't fake. History you can't erase. A limit you can act on.**
 
-[Live App](https://standing-web-chi.vercel.app/) · [REST API](https://standing-bsc-api.fly.dev/health) · [BscScan Registry](https://bscscan.com/address/0xDaf643ba3FdEaf9A2981B5cF93B6F910fA371249) · [Methodology](https://standing-web-chi.vercel.app/methodology) · [Offline Verifier](https://standing-web-chi.vercel.app/verify) · [Live Stats Proof](https://standing-web-chi.vercel.app/stats)
+[Live App](https://standing-web-chi.vercel.app/) · [REST API](https://standing-production-e1cd3fed.up.railway.app/health) · [BscScan Registry](https://bscscan.com/address/0xDaf643ba3FdEaf9A2981B5cF93B6F910fA371249) · [Methodology](https://standing-web-chi.vercel.app/methodology) · [Offline Verifier](https://standing-web-chi.vercel.app/verify) · [Live Stats Proof](https://standing-web-chi.vercel.app/stats)
 
 Standing is the Agent ID-native credit bureau for the agent economy on **BNB Smart Chain (BSC)**. Before a buyer, marketplace, or AI agent prepays, hires, copies, or escrows with another agent, Standing answers one question:
 
@@ -24,9 +24,9 @@ Standing is the Agent ID-native credit bureau for the agent economy on **BNB Sma
 | Surface | Endpoint / Contract |
 |---|---|
 | **Web Terminal** | [https://standing-web-chi.vercel.app/](https://standing-web-chi.vercel.app/) |
-| **REST API** | [https://standing-bsc-api.fly.dev](https://standing-bsc-api.fly.dev/health) |
-| **Remote MCP (`POST /mcp`)** | `https://standing-bsc-api.fly.dev/mcp` |
-| **Ed25519 JWKS** | [https://standing-bsc-api.fly.dev/.well-known/standing-keys.json](https://standing-bsc-api.fly.dev/.well-known/standing-keys.json) |
+| **REST API** | [https://standing-production-e1cd3fed.up.railway.app](https://standing-production-e1cd3fed.up.railway.app/health) |
+| **Remote MCP (`POST /mcp`)** | `https://standing-production-e1cd3fed.up.railway.app/mcp` |
+| **Ed25519 JWKS** | [https://standing-production-e1cd3fed.up.railway.app/.well-known/standing-keys.json](https://standing-production-e1cd3fed.up.railway.app/.well-known/standing-keys.json) |
 | **StandingRegistry (`chainId: 56`)** | [`0xDaf643ba3FdEaf9A2981B5cF93B6F910fA371249`](https://bscscan.com/address/0xDaf643ba3FdEaf9A2981B5cF93B6F910fA371249) (block `136465651`) |
 | **Binance Agent ID (`chainId: 56`)** | [`0x60b9262456de011f7d15a54cdd8c48baaa8b022f`](https://bscscan.com/address/0x60b9262456de011f7d15a54cdd8c48baaa8b022f) |
 
@@ -38,16 +38,16 @@ Every command below hits live BSC Mainnet production (`demoMode: false`):
 
 ```bash
 # 1. Live on-chain verified Agent ID holder proof (balanceOf > 0 re-checked on BSC)
-curl -s https://standing-bsc-api.fly.dev/v1/stats
+curl -s https://standing-production-e1cd3fed.up.railway.app/v1/stats
 
 # 2. Free credit score & USD exposure limit for a live claimed BSC agent
-curl -s https://standing-bsc-api.fly.dev/v1/agents/8026719333883798516408653160943567781687389279024736404145367338204423011170/score
+curl -s https://standing-production-e1cd3fed.up.railway.app/v1/agents/8026719333883798516408653160943567781687389279024736404145367338204423011170/score
 
 # 3. Real HTTP 402 Payment Required x402 USDT challenge bound to reportId
-curl -i -s https://standing-bsc-api.fly.dev/v1/agents/8026719333883798516408653160943567781687389279024736404145367338204423011170/report
+curl -i -s https://standing-production-e1cd3fed.up.railway.app/v1/agents/8026719333883798516408653160943567781687389279024736404145367338204423011170/report
 
 # 4. Live stateless Streamable HTTP MCP tool discovery
-curl -s -X POST https://standing-bsc-api.fly.dev/mcp \
+curl -s -X POST https://standing-production-e1cd3fed.up.railway.app/mcp \
   -H "Content-Type: application/json" \
   -H "Accept: application/json, text/event-stream" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
@@ -145,11 +145,11 @@ sequenceDiagram
    ```text
    agentKey = keccak256(abi.encodePacked(agentId, principal, salt))
    ```
-   Then submit the confirmed `txHash` with `Authorization: Bearer <stk_key>` (and matching `salt`, `name`, `description`, `capabilities`) to `POST https://standing-bsc-api.fly.dev/v1/fleet/register`. Providing a distinct `executorAddress` earns **`+10 Authority`**.
+   Then submit the confirmed `txHash` with `Authorization: Bearer <stk_key>` (and matching `salt`, `name`, `description`, `capabilities`) to `POST https://standing-production-e1cd3fed.up.railway.app/v1/fleet/register`. Providing a distinct `executorAddress` earns **`+10 Authority`**.
 3. **Publish Scoped Mandate (`/dashboard`):** Sign an EIP-712 `StandingMandate` at [standing-web-chi.vercel.app/dashboard](https://standing-web-chi.vercel.app/dashboard) (per-job/monthly USD caps + allowed actions) to earn **`+10 Authority`**.
 
 ### 2. For Buyers & x402 Clients
-Send the base64-encoded JSON proof in the `X-PAYMENT` (or `b402-receipt`) header when retrying `GET https://standing-bsc-api.fly.dev/v1/reports/<reportId>`:
+Send the base64-encoded JSON proof in the `X-PAYMENT` (or `b402-receipt`) header when retrying `GET https://standing-production-e1cd3fed.up.railway.app/v1/reports/<reportId>`:
 
 ```json
 {
@@ -165,7 +165,7 @@ Send the base64-encoded JSON proof in the `X-PAYMENT` (or `b402-receipt`) header
 }
 ```
 
-Verify any report offline at [standing-web-chi.vercel.app/verify](https://standing-web-chi.vercel.app/verify) or via `POST https://standing-bsc-api.fly.dev/v1/reports/verify`.
+Verify any report offline at [standing-web-chi.vercel.app/verify](https://standing-web-chi.vercel.app/verify) or via `POST https://standing-production-e1cd3fed.up.railway.app/v1/reports/verify`.
 
 ### 3. For Marketplaces, Smart Contracts & MCP Agents
 - **Remote MCP (`POST /mcp`):**
@@ -173,14 +173,14 @@ Verify any report offline at [standing-web-chi.vercel.app/verify](https://standi
   {
     "mcpServers": {
       "standing": {
-        "url": "https://standing-bsc-api.fly.dev/mcp"
+        "url": "https://standing-production-e1cd3fed.up.railway.app/mcp"
       }
     }
   }
   ```
   Local stdio mode: `pnpm --filter @standing/api mcp`.
 - **Direct On-Chain Reads:** Call `StandingRegistry.isFresh(agentKey)` or `StandingRegistry.getFreshReport(agentKey)` on `0xDaf643ba3FdEaf9A2981B5cF93B6F910fA371249` (fail-closed — reverts if unanchored, expired, revoked, or principal no longer holds their Agent ID).
-- **Embeddable Credit Badge:** `https://standing-bsc-api.fly.dev/badge/<agentId>.svg`.
+- **Embeddable Credit Badge:** `https://standing-production-e1cd3fed.up.railway.app/badge/<agentId>.svg`.
 
 ---
 
@@ -190,23 +190,50 @@ The principal aggregate is a principal-bounded summary of existing limits (regis
 
 ```bash
 # 1. Preflight decision (allow / cap / deny) + 5-minute Ed25519-signed receipt
-curl -s -X POST https://standing-bsc-api.fly.dev/v1/preflight \
+curl -s -X POST https://standing-production-e1cd3fed.up.railway.app/v1/preflight \
   -H "Content-Type: application/json" \
   -d '{"agentId":"8026719333883798516408653160943567781687389279024736404145367338204423011170","amountUsd":50,"purpose":"data_purchase"}'
 
 # 2. Verify a signed preflight receipt
-curl -s -X POST https://standing-bsc-api.fly.dev/v1/preflight/verify \
+curl -s -X POST https://standing-production-e1cd3fed.up.railway.app/v1/preflight/verify \
   -H "Content-Type: application/json" \
   -d @receipt.json
 
 # 3. Principal-bounded aggregate fleet credit summary
-curl -s https://standing-bsc-api.fly.dev/v1/principals/0x97ecf96ae2ef005f7300ab508c035357d0e720df/credit
+curl -s https://standing-production-e1cd3fed.up.railway.app/v1/principals/0x97ecf96ae2ef005f7300ab508c035357d0e720df/credit
 
 # 4. Compact (<2KB) Ed25519-signed credential for A2A AgentCards + verification
-curl -s https://standing-bsc-api.fly.dev/v1/credential/8026719333883798516408653160943567781687389279024736404145367338204423011170
-curl -s -X POST https://standing-bsc-api.fly.dev/v1/credential/verify \
+curl -s https://standing-production-e1cd3fed.up.railway.app/v1/credential/8026719333883798516408653160943567781687389279024736404145367338204423011170
+curl -s -X POST https://standing-production-e1cd3fed.up.railway.app/v1/credential/verify \
   -H "Content-Type: application/json" \
   -d @credential.json
+
+# 5. Autonomous agent discovery (service descriptor + machine-first llms.txt)
+curl -s https://standing-production-e1cd3fed.up.railway.app/.well-known/standing.json
+curl -s https://standing-production-e1cd3fed.up.railway.app/llms.txt
+
+# 6. Wallet Policy Gate (standing.policy.v1) — fail-closed check before signing a transfer
+curl -s -X POST https://standing-production-e1cd3fed.up.railway.app/v1/policy/evaluate \
+  -H "Content-Type: application/json" \
+  -d '{"policy":{"version":"standing.policy.v1","policyId":"treasury-v1","maxTxUsd":100,"minConfidence":40},"intent":{"to":"0x97ecf96ae2ef005f7300ab508c035357d0e720df","amountUsd":15,"purpose":"data_purchase"},"receipt":{...}}'
+```
+
+### `@standing/guard` Wallet Policy SDK
+
+Use `@standing/guard` to verify preflight receipts offline against `/.well-known/standing-keys.json` and enforce `standing.policy.v1` before signing any transfer:
+
+```ts
+import { createDefaultWalletPolicy, createStandingGuard } from "@standing/guard";
+
+const guard = createStandingGuard({
+  baseUrl: "https://standing-production-e1cd3fed.up.railway.app",
+  policy: createDefaultWalletPolicy({ policyId: "treasury-v1", maxTxUsd: 100, minConfidence: 40 }),
+});
+
+await guard.guardAction(
+  { agentId, to: counterpartyAddress, amountUsd: 15, purpose: "data_purchase" },
+  async (receipt) => sendUsdtTransfer(counterpartyAddress, receipt.approvedUsd)
+);
 ```
 
 Example A2A `AgentCard` embedding a signed Standing credential under `standing`:
@@ -231,12 +258,12 @@ Example A2A `AgentCard` embedding a signed Standing credential under `standing`:
 
 ## API & MCP Reference
 
-### REST API (`32` routes)
+### REST API (`35` routes)
 
 | Group | Endpoints | Auth |
 |---|---|---|
-| **Public Discovery** | `GET /health`, `GET /.well-known/standing-keys.json`, `GET /v1/methodology`, `GET /v1/stats`, `GET /v1/agents`, `GET /v1/agents/:id`, `GET /v1/agents/:id/score`, `GET /badge/:id.svg` | Public |
-| **Preflight & Credentials** | `POST /v1/preflight`, `POST /v1/preflight/verify`, `GET /v1/credential/:agentId`, `POST /v1/credential/verify`, `GET /v1/principals/:address/credit` | Public |
+| **Public Discovery** | `GET /health`, `GET /.well-known/standing.json`, `GET /.well-known/standing-keys.json`, `GET /llms.txt`, `GET /v1/methodology`, `GET /v1/stats`, `GET /v1/agents`, `GET /v1/agents/:id`, `GET /v1/agents/:id/score`, `GET /badge/:id.svg` | Public |
+| **Preflight, Policy & Credentials** | `POST /v1/preflight`, `POST /v1/preflight/verify`, `POST /v1/policy/evaluate`, `GET /v1/credential/:agentId`, `POST /v1/credential/verify`, `GET /v1/principals/:address/credit` | Public |
 | **Paid Reports & Verify** | `GET /v1/agents/:id/report`, `GET /v1/reports/:id`, `GET /v1/reports/:id/preview`, `POST /v1/reports/verify`, `POST /v1/reports/:id/verify`, `POST /v1/reports/:id/check` | x402 USDT (paid) / Public (verify, check) |
 | **Claim & Handoff** | `POST /v1/claim/handoff`, `GET /v1/claim/handoff/:id`, `POST /v1/claim/nonce`, `POST /v1/claim/verify` | EIP-712 `LinkAgent` |
 | **Fleet & Principal** | `POST /v1/fleet/register`, `GET /v1/principals/:id/fleet`, `GET /v1/fleet/:agentKey`, `POST /v1/mandate`, `GET /v1/dashboard` | `stk_` API key or session cookie |
@@ -263,7 +290,8 @@ Example A2A `AgentCard` embedding a signed Standing credential under `standing`:
 | `contracts/` | Foundry (`0.8.24`) | Immutable zero-custody `StandingRegistry`, testnet `MockAgentId`, deploy scripts, 12 stateful invariants. |
 | `packages/standing-core/` | `@standing/core` | Zod schemas, Scoring Engine v0 (`score-v0.1`), canonical evidence builder, RFC 8785 JCS + Ed25519/JWKS, EIP-712 `LinkAgent`, SQLite WAL `StorageAdapter`. |
 | `packages/standing-indexer/` | `@standing/indexer` | Split-RPC `StandingRegistry` log sync (adaptive block-range splitting), Etherscan V2 / Alchemy BSC history & ERC-721 Agent ID mint-age indexer, on-chain ownership checks, `AttestorClient` auto-anchoring, 5-minute recompute scheduler. |
-| `packages/standing-api/` | `@standing/api` | 27-route REST API, stateless Streamable HTTP + stdio MCP server, on-chain x402 BSC USDT verifier, HMAC session & `stk_` API key auth, SVG badges. |
+| `packages/standing-api/` | `@standing/api` | 35-route REST API, stateless Streamable HTTP + stdio MCP server (7 tools), on-chain x402 BSC USDT verifier, HMAC session & `stk_` API key auth, SVG badges. |
+| `packages/standing-guard/` | `@standing/guard` | Client SDK for offline Ed25519 receipt/credential verification and `standing.policy.v1` fail-closed wallet transfer gating. |
 | `packages/standing-sim/` | `@standing/sim` | Deterministic `mulberry32` stateful simulation + real shipping API path invariant verifier. |
 | `apps/standing-web/` | `@standing/web` | Next.js 15 App Router web terminal with canonical design tokens (`pnpm tokens:check`). |
 

@@ -1,21 +1,28 @@
 import { z } from "zod";
 import {
+  BSC_CHAIN_ID,
+  BSC_USDT_CONTRACT,
   GRADES,
   MAX_EVIDENCE_ITEMS,
   MAX_KEYRING_KEYS,
   MAX_LINKED_ADDRESSES,
   MAX_LIST_LIMIT,
   MAX_PAYMENTS_PER_SCORE,
+  MAX_POLICY_ALLOWED_PURPOSES,
+  MAX_POLICY_BLOCKED_ADDRESSES,
   MAX_PREFLIGHT_AMOUNT_USD,
   MAX_PREFLIGHT_PURPOSE_LENGTH,
   MAX_PREFLIGHT_REASONS,
   MAX_REASON_CODES,
   METHODOLOGY_VERSION,
+  PREFLIGHT_RECEIPT_TTL_SECONDS,
   REASON_CODES,
   STANDING_CREDENTIAL_VERSION,
   STANDING_KEYS_VERSION,
+  STANDING_POLICY_VERSION,
   STANDING_PREFLIGHT_VERSION,
   STANDING_REPORT_VERSION,
+  STANDING_SERVICE_DESCRIPTOR_VERSION,
 } from "./constants.js";
 import { STANDING_ERROR_CODES } from "./errors.js";
 
@@ -730,6 +737,94 @@ export const StandingCredentialSchema = StandingCredentialBodySchema.extend({
   signature: ReportSignatureSchema,
 });
 
+export const StandingServiceDescriptorSchema = z.object({
+  version: z.literal(STANDING_SERVICE_DESCRIPTOR_VERSION),
+  name: z.string().min(1).max(64),
+  description: z.string().min(1).max(512),
+  updatedAt: IsoTimestampSchema,
+  chains: z.array(z.number().int().positive()).min(1).max(8),
+  api: z.object({
+    baseUrl: z.string().url().max(512),
+    preflight: z.string().min(1).max(128),
+    preflightVerify: z.string().min(1).max(128),
+    credential: z.string().min(1).max(128),
+    credentialVerify: z.string().min(1).max(128),
+    policyEvaluate: z.string().min(1).max(128),
+    score: z.string().min(1).max(128),
+    report: z.string().min(1).max(128),
+    reportById: z.string().min(1).max(128),
+    stats: z.string().min(1).max(128),
+    principalCredit: z.string().min(1).max(128),
+    mcp: z.string().min(1).max(128),
+    keys: z.string().min(1).max(128),
+    llms: z.string().min(1).max(128),
+  }),
+  pricing: z.object({
+    reportUsdtUnits: z.string().min(1).max(64),
+    asset: EthereumAddressSchema,
+    payTo: EthereumAddressSchema,
+  }),
+  registry: z.object({
+    address: EthereumAddressSchema.nullable(),
+    chainId: z.number().int().positive(),
+  }),
+  auth: z.object({
+    reads: z.string().min(1).max(64),
+    writes: z.string().min(1).max(64),
+    paid: z.string().min(1).max(64),
+  }),
+});
+
+export const WalletPolicySchema = z.object({
+  version: z.literal(STANDING_POLICY_VERSION),
+  policyId: z.string().min(1).max(128),
+  maxTxUsd: z.number().finite().min(0).max(MAX_PREFLIGHT_AMOUNT_USD),
+  minConfidence: z.number().int().min(0).max(100).default(40),
+  allowedPurposes: z
+    .array(z.string().min(1).max(MAX_PREFLIGHT_PURPOSE_LENGTH))
+    .max(MAX_POLICY_ALLOWED_PURPOSES)
+    .default([]),
+  blockedAddresses: z
+    .array(EthereumAddressSchema)
+    .max(MAX_POLICY_BLOCKED_ADDRESSES)
+    .default([]),
+  requireMandateMatch: z.boolean().default(false),
+  maxReceiptAgeSeconds: z
+    .number()
+    .int()
+    .min(1)
+    .max(PREFLIGHT_RECEIPT_TTL_SECONDS)
+    .default(PREFLIGHT_RECEIPT_TTL_SECONDS),
+  allowedChainIds: z
+    .array(z.number().int().positive())
+    .min(1)
+    .max(8)
+    .default([BSC_CHAIN_ID]),
+});
+
+export const WalletTransferIntentSchema = z.object({
+  to: EthereumAddressSchema,
+  amountUsd: z.number().finite().min(0).max(MAX_PREFLIGHT_AMOUNT_USD),
+  purpose: z.string().min(1).max(MAX_PREFLIGHT_PURPOSE_LENGTH),
+  chainId: z.number().int().positive().default(BSC_CHAIN_ID),
+  asset: EthereumAddressSchema.default(
+    BSC_USDT_CONTRACT.toLowerCase() as `0x${string}`
+  ),
+});
+
+export const WalletPolicyDecisionSchema = z.enum(["approve", "reject"]);
+
+export const WalletPolicyResultSchema = z.object({
+  allowed: z.boolean(),
+  decision: WalletPolicyDecisionSchema,
+  approvedUsd: z.number().finite().min(0).max(MAX_PREFLIGHT_AMOUNT_USD),
+  reason: z.string().min(1).max(128),
+  policyId: z.string().min(1).max(128),
+  receiptId: z.string().min(1).max(128).nullable(),
+  reportHash: z.string().regex(SHA256_PREFIXED_REGEX).nullable(),
+  evaluatedAt: IsoTimestampSchema,
+});
+
 export type AgentId = z.infer<typeof AgentIdSchema>;
 export type EthereumAddress = z.infer<typeof EthereumAddressSchema>;
 export type Bytes32 = z.infer<typeof Bytes32Schema>;
@@ -800,3 +895,8 @@ export type PreflightSubject = z.infer<typeof PreflightSubjectSchema>;
 export type PreflightReceipt = z.infer<typeof PreflightReceiptSchema>;
 export type StandingCredentialBody = z.infer<typeof StandingCredentialBodySchema>;
 export type StandingCredential = z.infer<typeof StandingCredentialSchema>;
+export type StandingServiceDescriptor = z.infer<typeof StandingServiceDescriptorSchema>;
+export type WalletPolicy = z.infer<typeof WalletPolicySchema>;
+export type WalletTransferIntent = z.infer<typeof WalletTransferIntentSchema>;
+export type WalletPolicyDecision = z.infer<typeof WalletPolicyDecisionSchema>;
+export type WalletPolicyResult = z.infer<typeof WalletPolicyResultSchema>;

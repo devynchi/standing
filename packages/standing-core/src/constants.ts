@@ -2,6 +2,8 @@ export const STANDING_REPORT_VERSION = "standing.report.v1" as const;
 export const STANDING_KEYS_VERSION = "standing.keys.v1" as const;
 export const STANDING_PREFLIGHT_VERSION = "standing.preflight.v1" as const;
 export const STANDING_CREDENTIAL_VERSION = "standing.credential.v1" as const;
+export const STANDING_SERVICE_DESCRIPTOR_VERSION = "standing.service.v1" as const;
+export const STANDING_POLICY_VERSION = "standing.policy.v1" as const;
 export const METHODOLOGY_VERSION = "score-v0.1" as const;
 export const DEFAULT_DISCLAIMER =
   "Risk information, not investment advice. Scores are opinions based on public data." as const;
@@ -77,6 +79,8 @@ export const MAX_FLEET_AGENTS_PER_PRINCIPAL = 1000 as const;
 export const MAX_PREFLIGHT_AMOUNT_USD = 1_000_000 as const;
 export const MAX_PREFLIGHT_PURPOSE_LENGTH = 128 as const;
 export const MAX_PREFLIGHT_REASONS = 32 as const;
+export const MAX_POLICY_ALLOWED_PURPOSES = 32 as const;
+export const MAX_POLICY_BLOCKED_ADDRESSES = 256 as const;
 export const FLEET_CONCENTRATION_WARNING_THRESHOLD = 5 as const;
 
 export const GRADES = ["AAA", "AA", "A", "BBB", "BB", "B", "CCC"] as const;
