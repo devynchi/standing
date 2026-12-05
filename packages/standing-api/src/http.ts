@@ -367,6 +367,35 @@ async function handleRequest(
       return;
     }
 
+    if (method === "POST" && pathname === "/v1/preflight") {
+      const body = await readJsonBody(req);
+      sendJson(res, 200, await service.preflight(body));
+      return;
+    }
+
+    if (method === "POST" && pathname === "/v1/preflight/verify") {
+      const body = await readJsonBody(req);
+      sendJson(res, 200, service.verifyPreflightReceipt(body));
+      return;
+    }
+
+    if (method === "POST" && pathname === "/v1/credential/verify") {
+      const body = await readJsonBody(req);
+      sendJson(res, 200, service.verifyCredentialPayload(body));
+      return;
+    }
+
+    const credentialMatch = /^\/v1\/credential\/([^/]+)$/.exec(pathname);
+    if (
+      method === "GET" &&
+      credentialMatch !== null &&
+      credentialMatch[1] !== undefined
+    ) {
+      const agentId = decodePathSegment(credentialMatch[1]);
+      sendJson(res, 200, await service.getCredential(agentId));
+      return;
+    }
+
     if (method === "GET" && pathname === "/v1/agents") {
       const queryObj: Record<string, string> = {};
       for (const [k, v] of parsedUrl.searchParams.entries()) {
@@ -548,6 +577,19 @@ async function handleRequest(
       const body = await readJsonBody(req);
       const result = await service.registerFleetAgent(principal, body);
       sendJson(res, 201, result);
+      return;
+    }
+
+    const principalCreditMatch = /^\/v1\/principals\/([^/]+)\/credit$/.exec(
+      pathname
+    );
+    if (
+      method === "GET" &&
+      principalCreditMatch !== null &&
+      principalCreditMatch[1] !== undefined
+    ) {
+      const address = decodePathSegment(principalCreditMatch[1]);
+      sendJson(res, 200, service.getPrincipalCredit(address));
       return;
     }
 

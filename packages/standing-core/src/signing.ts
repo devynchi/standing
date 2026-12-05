@@ -451,3 +451,68 @@ export function verifyReport(
     verifiedAt,
   };
 }
+
+export interface SignedEnvelope {
+  canonicalJson: string;
+  hash: string;
+  signature: { alg: "Ed25519"; kid: string; value: string };
+}
+
+export function signCanonicalPayload(
+  payload: unknown,
+  signingKey: SigningKeyEntry
+): SignedEnvelope {
+  assertPrecondition(
+    payload !== undefined,
+    "Payload must be defined and JSON-serializable"
+  );
+  const canonicalJson = canonicalizeJson(payload);
+  const hash = sha256Prefixed(canonicalJson);
+  const privateKey = createPrivateKey(signingKey.privateKeyPem);
+  assertPrecondition(
+    privateKey.asymmetricKeyType === "ed25519",
+    "Signing key must be Ed25519"
+  );
+  const signatureBytes = cryptoSign(
+    null,
+    Buffer.from(canonicalJson, "utf8"),
+    privateKey
+  );
+  const signatureValue = signatureBytes.toString("base64");
+  assertPostcondition(signatureValue.length > 0, "Empty Ed25519 signature");
+  return {
+    canonicalJson,
+    hash,
+    signature: {
+      alg: "Ed25519",
+      kid: signingKey.kid,
+      value: signatureValue,
+    },
+  };
+}
+
+export function verifyCanonicalPayload(
+  payload: unknown,
+  signature: { alg: string; kid: string; value: string },
+  publicKeyPem: string
+): boolean {
+  try {
+    if (signature.alg !== "Ed25519" || signature.value.length === 0) {
+      return false;
+    }
+    const canonicalJson = canonicalizeJson(payload);
+    const publicKeyObj = createPublicKey(publicKeyPem);
+    if (publicKeyObj.asymmetricKeyType !== "ed25519") {
+      return false;
+    }
+    const sigBuffer = Buffer.from(signature.value, "base64");
+    return cryptoVerify(
+      null,
+      Buffer.from(canonicalJson, "utf8"),
+      publicKeyObj,
+      sigBuffer
+    );
+  } catch {
+    return false;
+  }
+}

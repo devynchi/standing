@@ -27,17 +27,26 @@ import {
   GradeSchema,
   HexSignatureSchema,
   MAX_LIST_LIMIT,
+  PREFLIGHT_RECEIPT_TTL_SECONDS,
   PRIMARY_AGENT_SALT,
+  PreflightReceiptSchema,
+  PreflightRequestSchema,
   REASON_CODE_DESCRIPTIONS,
   REPORT_TTL_SECONDS,
+  STANDING_CREDENTIAL_VERSION,
   STANDING_EIP712_DOMAIN,
+  STANDING_PREFLIGHT_VERSION,
   STANDING_REGISTRY_ABI,
   STANDING_REPORT_VERSION,
+  StandingCredentialSchema,
   StandingError,
   TxHashSchema,
   ZERO_ADDRESS,
+  aggregatePrincipalCredit,
+  assertPostcondition,
   assertPrecondition,
   buildCanonicalScoringEvidence,
+  buildCredentialBody,
   buildLinkAgentTypedData,
   buildPrimaryProfilePayload,
   bytes32ToReportHash,
@@ -46,6 +55,7 @@ import {
   computeLinkAgentTypedDataHash,
   computeProfileHash,
   daysBetweenIso,
+  decidePreflight,
   evaluateStandingScore,
   extractAgentNameFromTokenUri,
   extractAuthorityAuditSignals,
@@ -55,7 +65,10 @@ import {
   getMethodologySpec,
   serializeLinkAgentTypedData,
   sha256Bytes32,
+  signCanonicalPayload,
   signReport,
+  verifyCanonicalPayload,
+  verifyCredentialSignature,
   verifyLinkAgentSignature,
   verifyReport,
   type AgentAddressRecord,
@@ -76,12 +89,18 @@ import {
   type MethodologySpec,
   type OnchainAnchor,
   type PaymentRecord,
+  type PreflightDecisionResult,
+  type PreflightMandateInput,
+  type PreflightReceipt,
+  type PrincipalCreditMember,
+  type PrincipalCreditSummary,
   type ReasonCode,
   type ReportCheckRecord,
   type ReportPurchaseRecord,
   type ReportV1,
   type ReportVerifyResult,
   type ScoringEvidenceInput,
+  type StandingCredential,
   type StandingKeysDocument,
   type StatsProof,
   type StorageAdapter,
@@ -1244,6 +1263,230 @@ export class StandingService {
     };
   }
 
+  private resolveLatestValidMandate(agentId: string): PreflightMandateInput | null {
+    const logs = this.storage.listAuditLogs(MAX_LIST_LIMIT);
+    for (let i = 0; i < logs.length; i += 1) {
+      const log = logs[i];
+      if (
+        log === undefined ||
+        log.targetId !== agentId ||
+        log.action !== "mandate_published"
+      ) {
+        continue;
+      }
+      const meta = parseJsonSafe(log.metadataJson);
+      if (meta["signatureValid"] !== true) {
+        continue;
+      }
+      const parsedHash = Bytes32Schema.safeParse(meta["mandateHash"]);
+      if (!parsedHash.success) {
+        continue;
+      }
+      const rawMandate = meta["mandate"];
+      if (typeof rawMandate !== "object" || rawMandate === null) {
+        continue;
+      }
+      const mandateObj = rawMandate as Record<string, unknown>;
+      const maxPerJobUsd = mandateObj["maxPerJobUsd"];
+      const expiresAt = mandateObj["expiresAt"];
+      const rawActions = mandateObj["allowedActions"];
+      if (
+        typeof maxPerJobUsd !== "number" ||
+        !Number.isFinite(maxPerJobUsd) ||
+        maxPerJobUsd < 0 ||
+        typeof expiresAt !== "number" ||
+        !Number.isFinite(expiresAt) ||
+        !Array.isArray(rawActions)
+      ) {
+        continue;
+      }
+      const allowedActions: string[] = [];
+      for (let j = 0; j < rawActions.length && j < MAX_MANDATE_ACTIONS; j += 1) {
+        const action = rawActions[j];
+        if (typeof action === "string" && action.length > 0) {
+          allowedActions.push(action);
+        }
+      }
+      return {
+        mandateHash: parsedHash.data,
+        maxPerJobUsd,
+        allowedActions,
+        expiresAtSec: Math.floor(expiresAt),
+      };
+    }
+    return null;
+  }
+
+  public async preflight(
+    rawInput: unknown,
+    nowMs: number = Date.now()
+  ): Promise<{ decision: PreflightDecisionResult; receipt: PreflightReceipt }> {
+    const parsed = PreflightRequestSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new StandingError("INVALID_INPUT", "Invalid preflight request", {
+        issues: parsed.error.issues,
+      });
+    }
+    const input = parsed.data;
+    const agent = this.resolveAgent(input.agentId);
+    if (agent === null) {
+      throw new StandingError("NOT_FOUND", "Agent not found", {
+        agentId: input.agentId,
+      });
+    }
+
+    const report = await this.evaluateAndIssueReport(agent.agentId, { nowMs });
+    const mandate = this.resolveLatestValidMandate(agent.agentId);
+    const decision = decidePreflight({
+      amountUsd: input.amountUsd,
+      purpose: input.purpose,
+      nowMs,
+      report,
+      mandate,
+    });
+
+    const issuedAt = new Date(nowMs).toISOString();
+    const expiresAt = new Date(
+      nowMs + PREFLIGHT_RECEIPT_TTL_SECONDS * 1000
+    ).toISOString();
+
+    const body = {
+      version: STANDING_PREFLIGHT_VERSION,
+      receiptId: generateId("pf"),
+      nonce: randomBytes(16).toString("hex"),
+      requester: input.requester ?? null,
+      subject: {
+        agentId: report.subject.agentId,
+        address: report.subject.address,
+        ...(report.subject.agentKey !== undefined
+          ? { agentKey: report.subject.agentKey }
+          : {}),
+        ...(report.subject.principal !== undefined
+          ? { principal: report.subject.principal }
+          : {}),
+      },
+      decision: decision.decision,
+      amountUsd: input.amountUsd,
+      approvedUsd: decision.approvedUsd,
+      perJobUsd: decision.perJobUsd,
+      monthlyUsd: decision.monthlyUsd,
+      confidence: decision.confidence,
+      coldStart: decision.coldStart,
+      mandateStatus: decision.mandateStatus,
+      mandateHash: decision.mandateHash,
+      purpose: input.purpose,
+      reportId: report.reportId,
+      reportHash: report.reportHash,
+      reasons: decision.reasons,
+      issuedAt,
+      expiresAt,
+    };
+
+    const envelope = signCanonicalPayload(
+      body,
+      this.keyRing.getActiveSigningKey(nowMs)
+    );
+    const receipt = PreflightReceiptSchema.parse({
+      ...body,
+      signature: envelope.signature,
+    });
+
+    assertPostcondition(
+      receipt.reportHash === report.reportHash,
+      "Preflight receipt reportHash mismatch"
+    );
+    assertPostcondition(
+      Date.parse(receipt.expiresAt) > Date.parse(receipt.issuedAt),
+      "Preflight receipt expiresAt must be after issuedAt"
+    );
+
+    return { decision, receipt };
+  }
+
+  public verifyPreflightReceipt(
+    rawInput: unknown,
+    nowMs: number = Date.now()
+  ): { valid: boolean; reason: string } {
+    const candidate =
+      typeof rawInput === "object" && rawInput !== null && "receipt" in rawInput
+        ? (rawInput as { receipt: unknown }).receipt
+        : rawInput;
+    const parsed = PreflightReceiptSchema.safeParse(candidate);
+    if (!parsed.success) {
+      return { valid: false, reason: "malformed" };
+    }
+    const keyEntry = this.keyRing.getPublicKey(parsed.data.signature.kid);
+    if (keyEntry === undefined) {
+      return { valid: false, reason: "unknown_kid" };
+    }
+    const { signature, ...body } = parsed.data;
+    const signatureOk = verifyCanonicalPayload(
+      body,
+      signature,
+      keyEntry.publicKeyPem
+    );
+    if (!signatureOk) {
+      return { valid: false, reason: "invalid_signature" };
+    }
+    const expiresMs = Date.parse(parsed.data.expiresAt);
+    if (!Number.isFinite(expiresMs) || nowMs > expiresMs) {
+      return { valid: false, reason: "expired" };
+    }
+    return { valid: true, reason: "ok" };
+  }
+
+  public async getCredential(
+    identifier: string,
+    nowMs: number = Date.now()
+  ): Promise<StandingCredential> {
+    const agent = this.resolveAgent(identifier);
+    if (agent === null) {
+      throw new StandingError("NOT_FOUND", "Agent not found", { identifier });
+    }
+    const report = await this.evaluateAndIssueReport(agent.agentId, { nowMs });
+    const body = buildCredentialBody(report);
+    const envelope = signCanonicalPayload(
+      body,
+      this.keyRing.getActiveSigningKey(nowMs)
+    );
+    const credential = StandingCredentialSchema.parse({
+      ...body,
+      signature: envelope.signature,
+    });
+    assertPostcondition(
+      credential.version === STANDING_CREDENTIAL_VERSION &&
+        credential.reportHash === report.reportHash,
+      "Credential reportHash mismatch"
+    );
+    return credential;
+  }
+
+  public verifyCredentialPayload(
+    rawInput: unknown,
+    nowMs: number = Date.now()
+  ): { valid: boolean; reason: string } {
+    const parsed = StandingCredentialSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      return { valid: false, reason: "malformed" };
+    }
+    const keyEntry = this.keyRing.getPublicKey(parsed.data.signature.kid);
+    if (keyEntry === undefined) {
+      return { valid: false, reason: "unknown_kid" };
+    }
+    const signatureOk = verifyCredentialSignature(
+      parsed.data,
+      keyEntry.publicKeyPem
+    );
+    if (!signatureOk) {
+      return { valid: false, reason: "invalid_signature" };
+    }
+    const expiresMs = Date.parse(parsed.data.expiresAt);
+    if (!Number.isFinite(expiresMs) || nowMs > expiresMs) {
+      return { valid: false, reason: "expired" };
+    }
+    return { valid: true, reason: "ok" };
+  }
+
   public async getAgentProfile(
     identifier: string,
     nowMs: number = Date.now()
@@ -2062,6 +2305,82 @@ export class StandingService {
         latestReport: this.storage.getLatestReportByAgentKey(fleetAgent.agentKey),
       })),
     };
+  }
+
+  public getPrincipalCredit(
+    rawAddress: string,
+    nowMs: number = Date.now()
+  ): PrincipalCreditSummary {
+    const fleetView = this.listPrincipalFleet(rawAddress);
+    if (fleetView.agent === null) {
+      throw new StandingError("NOT_FOUND", "Principal agent not found", {
+        address: fleetView.principal,
+      });
+    }
+
+    const rawPrincipalReport = this.storage.getLatestReportByAgentId(
+      fleetView.agent.agentId
+    );
+    const principalReport =
+      rawPrincipalReport !== null &&
+      Number.isFinite(Date.parse(rawPrincipalReport.expiresAt)) &&
+      nowMs <= Date.parse(rawPrincipalReport.expiresAt)
+        ? rawPrincipalReport
+        : null;
+
+    const principalPerJobUsd = principalReport?.exposureLimit.perJobUsd ?? 0;
+    const principalMonthlyUsd = principalReport?.exposureLimit.monthlyUsd ?? 0;
+
+    const activeFleet = fleetView.fleetAgents.filter(
+      (item) => item.fleetAgent.status === "active"
+    );
+    const activeFleetCount = activeFleet.length;
+    const members: PrincipalCreditMember[] = [];
+
+    for (let i = 0; i < activeFleet.length; i += 1) {
+      const item = activeFleet[i];
+      if (item === undefined) {
+        continue;
+      }
+      const agentKeyReport = item.latestReport;
+      const agentKeyValid =
+        agentKeyReport !== null &&
+        Number.isFinite(Date.parse(agentKeyReport.expiresAt)) &&
+        nowMs <= Date.parse(agentKeyReport.expiresAt);
+
+      const resolvedReport = agentKeyValid ? agentKeyReport : principalReport;
+      if (resolvedReport === null) {
+        continue;
+      }
+      const expiresMs = Date.parse(resolvedReport.expiresAt);
+      if (!Number.isFinite(expiresMs) || nowMs > expiresMs) {
+        continue;
+      }
+
+      members.push({
+        agentKey: item.fleetAgent.agentKey,
+        name: item.fleetAgent.name,
+        reportBinding: agentKeyValid ? "agent_key" : "principal",
+        perJobUsd: resolvedReport.exposureLimit.perJobUsd,
+        monthlyUsd: resolvedReport.exposureLimit.monthlyUsd,
+        score: resolvedReport.score,
+        grade: resolvedReport.grade,
+        confidence: resolvedReport.confidence,
+        reportId: resolvedReport.reportId,
+        reportHash: resolvedReport.reportHash,
+        anchorTxHash: resolvedReport.onchainAnchor?.txHash ?? null,
+      });
+    }
+
+    return aggregatePrincipalCredit({
+      principal: fleetView.principal,
+      agentId: fleetView.agent.agentId,
+      activeFleetCount,
+      principalPerJobUsd,
+      principalMonthlyUsd,
+      members,
+      nowIso: new Date(nowMs).toISOString(),
+    });
   }
 
   public getFleetAgent(rawAgentKey: string): {

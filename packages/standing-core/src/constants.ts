@@ -1,5 +1,7 @@
 export const STANDING_REPORT_VERSION = "standing.report.v1" as const;
 export const STANDING_KEYS_VERSION = "standing.keys.v1" as const;
+export const STANDING_PREFLIGHT_VERSION = "standing.preflight.v1" as const;
+export const STANDING_CREDENTIAL_VERSION = "standing.credential.v1" as const;
 export const METHODOLOGY_VERSION = "score-v0.1" as const;
 export const DEFAULT_DISCLAIMER =
   "Risk information, not investment advice. Scores are opinions based on public data." as const;
@@ -25,6 +27,7 @@ export const WATCH_ALERT_PRICE_USDT_UNITS = "100000" as const;
 export const REPORT_TTL_SECONDS = 86400 as const;
 export const MAX_ANCHOR_TTL_SECONDS = 604800 as const;
 export const CLAIM_NONCE_TTL_SECONDS = 600 as const;
+export const PREFLIGHT_RECEIPT_TTL_SECONDS = 300 as const;
 export const PAYMENT_MAX_AGE_SECONDS = 600 as const;
 export const MIN_PAYMENT_CONFIRMATIONS = 3 as const;
 
@@ -71,6 +74,10 @@ export const MAX_CANONICAL_DEPTH = 32 as const;
 export const MAX_KEYRING_KEYS = 64 as const;
 export const MAX_WATCHLIST_PER_USER = 500 as const;
 export const MAX_FLEET_AGENTS_PER_PRINCIPAL = 1000 as const;
+export const MAX_PREFLIGHT_AMOUNT_USD = 1_000_000 as const;
+export const MAX_PREFLIGHT_PURPOSE_LENGTH = 128 as const;
+export const MAX_PREFLIGHT_REASONS = 32 as const;
+export const FLEET_CONCENTRATION_WARNING_THRESHOLD = 5 as const;
 
 export const GRADES = ["AAA", "AA", "A", "BBB", "BB", "B", "CCC"] as const;
 export type Grade = (typeof GRADES)[number];

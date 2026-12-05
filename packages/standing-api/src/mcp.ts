@@ -6,6 +6,8 @@ import {
   EthereumAddressSchema,
   GradeSchema,
   MAX_LIST_LIMIT,
+  MAX_PREFLIGHT_AMOUNT_USD,
+  MAX_PREFLIGHT_PURPOSE_LENGTH,
   ReasonCodeSchema,
   StandingError,
   isStandingError,
@@ -97,6 +99,28 @@ export function createStandingMcpServer(service: StandingService): McpServer {
       try {
         const summary = await service.getAgentScore(args.agentId);
         return toMcpResult(summary as unknown as Record<string, unknown>);
+      } catch (err: unknown) {
+        return toMcpError(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "standing_guard",
+    {
+      title: "Standing Preflight Guard",
+      description:
+        "Decide whether to expose a given USD amount to an agent before paying or hiring it. Returns allow/cap/deny, the approved amount, reason codes, and an Ed25519-signed receipt. Free.",
+      inputSchema: {
+        agentId: z.string().min(1).max(128),
+        amountUsd: z.number().finite().min(0).max(MAX_PREFLIGHT_AMOUNT_USD),
+        purpose: z.string().min(1).max(MAX_PREFLIGHT_PURPOSE_LENGTH),
+      },
+    },
+    async (args) => {
+      try {
+        const result = await service.preflight(args);
+        return toMcpResult(result as unknown as Record<string, unknown>);
       } catch (err: unknown) {
         return toMcpError(err);
       }

@@ -6,10 +6,15 @@ import {
   MAX_LINKED_ADDRESSES,
   MAX_LIST_LIMIT,
   MAX_PAYMENTS_PER_SCORE,
+  MAX_PREFLIGHT_AMOUNT_USD,
+  MAX_PREFLIGHT_PURPOSE_LENGTH,
+  MAX_PREFLIGHT_REASONS,
   MAX_REASON_CODES,
   METHODOLOGY_VERSION,
   REASON_CODES,
+  STANDING_CREDENTIAL_VERSION,
   STANDING_KEYS_VERSION,
+  STANDING_PREFLIGHT_VERSION,
   STANDING_REPORT_VERSION,
 } from "./constants.js";
 import { STANDING_ERROR_CODES } from "./errors.js";
@@ -658,6 +663,74 @@ export const ListAgentsQuerySchema = z.object({
   offset: z.coerce.number().int().min(0).max(10000).default(0),
 });
 
+export const PreflightDecisionSchema = z.enum(["allow", "cap", "deny"]);
+
+export const PreflightMandateStatusSchema = z.enum([
+  "none",
+  "matched",
+  "capped",
+  "denied_action",
+  "expired",
+]);
+
+export const PreflightRequestSchema = z.object({
+  agentId: z.string().min(1).max(128),
+  amountUsd: z.number().finite().min(0).max(MAX_PREFLIGHT_AMOUNT_USD),
+  purpose: z.string().min(1).max(MAX_PREFLIGHT_PURPOSE_LENGTH),
+  requester: EthereumAddressSchema.optional(),
+});
+
+export const PreflightSubjectSchema = z.object({
+  agentId: AgentIdSchema,
+  address: EthereumAddressSchema,
+  agentKey: Bytes32Schema.optional(),
+  principal: EthereumAddressSchema.optional(),
+});
+
+export const PreflightReceiptSchema = z.object({
+  version: z.literal(STANDING_PREFLIGHT_VERSION),
+  receiptId: z.string().min(1).max(128),
+  nonce: z.string().min(1).max(128),
+  requester: EthereumAddressSchema.nullable(),
+  subject: PreflightSubjectSchema,
+  decision: PreflightDecisionSchema,
+  amountUsd: z.number().finite().min(0).max(MAX_PREFLIGHT_AMOUNT_USD),
+  approvedUsd: z.number().finite().min(0).max(MAX_PREFLIGHT_AMOUNT_USD),
+  perJobUsd: z.number().finite().min(0),
+  monthlyUsd: z.number().finite().min(0),
+  confidence: z.number().int().min(0).max(100),
+  coldStart: z.boolean(),
+  mandateStatus: PreflightMandateStatusSchema,
+  mandateHash: Bytes32Schema.nullable(),
+  purpose: z.string().min(1).max(MAX_PREFLIGHT_PURPOSE_LENGTH),
+  reportId: z.string().min(1).max(128),
+  reportHash: z.string().regex(SHA256_PREFIXED_REGEX),
+  reasons: z.array(ReasonCodeSchema).max(MAX_PREFLIGHT_REASONS),
+  issuedAt: IsoTimestampSchema,
+  expiresAt: IsoTimestampSchema,
+  signature: ReportSignatureSchema,
+});
+
+export const StandingCredentialBodySchema = z.object({
+  version: z.literal(STANDING_CREDENTIAL_VERSION),
+  subject: PreflightSubjectSchema,
+  score: z.number().int().min(300).max(850),
+  grade: GradeSchema,
+  confidence: z.number().int().min(0).max(100),
+  exposureLimit: ExposureLimitSchema,
+  methodologyVersion: z.string().min(1).max(64),
+  reportId: z.string().min(1).max(128),
+  reportHash: z.string().regex(SHA256_PREFIXED_REGEX),
+  anchor: OnchainAnchorSchema.nullable(),
+  issuedAt: IsoTimestampSchema,
+  expiresAt: IsoTimestampSchema,
+});
+
+export const StandingCredentialSchema = StandingCredentialBodySchema.extend({
+  signature: ReportSignatureSchema,
+});
+
+export type AgentId = z.infer<typeof AgentIdSchema>;
 export type EthereumAddress = z.infer<typeof EthereumAddressSchema>;
 export type Bytes32 = z.infer<typeof Bytes32Schema>;
 export type TxHash = z.infer<typeof TxHashSchema>;
@@ -720,3 +793,10 @@ export type AuditLogRecord = z.infer<typeof AuditLogRecordSchema>;
 export type StandingPublicKeyEntry = z.infer<typeof StandingPublicKeyEntrySchema>;
 export type StandingKeysDocument = z.infer<typeof StandingKeysDocumentSchema>;
 export type ListAgentsQuery = z.infer<typeof ListAgentsQuerySchema>;
+export type PreflightDecision = z.infer<typeof PreflightDecisionSchema>;
+export type PreflightMandateStatus = z.infer<typeof PreflightMandateStatusSchema>;
+export type PreflightRequest = z.infer<typeof PreflightRequestSchema>;
+export type PreflightSubject = z.infer<typeof PreflightSubjectSchema>;
+export type PreflightReceipt = z.infer<typeof PreflightReceiptSchema>;
+export type StandingCredentialBody = z.infer<typeof StandingCredentialBodySchema>;
+export type StandingCredential = z.infer<typeof StandingCredentialSchema>;

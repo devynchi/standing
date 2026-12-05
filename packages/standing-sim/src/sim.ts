@@ -19,6 +19,7 @@ import {
   MIN_PAYMENT_CONFIRMATIONS,
   MONTHLY_EXPOSURE_MULTIPLIER,
   PAYMENT_MAX_AGE_SECONDS,
+  PREFLIGHT_RECEIPT_TTL_SECONDS,
   REPORT_PRICE_USDT_UNITS,
   REPORT_TTL_SECONDS,
   SCORE_MAX,
@@ -26,13 +27,16 @@ import {
   SCORE_WEIGHTS,
   STALE_DATA_CONFIDENCE_PENALTY,
   STALE_DATA_DAYS,
+  STANDING_PREFLIGHT_VERSION,
   STANDING_REPORT_VERSION,
   SUBSCORE_MAX,
   SUBSCORE_MIN,
   SYBIL_PAYMENT_SUBSCORE_CAP,
   SqliteStorageAdapter,
   ZERO_BYTES32,
+  aggregatePrincipalCredit,
   assertPrecondition,
+  buildCredentialBody,
   buildLinkAgentTypedData,
   canonicalizeJson,
   clamp,
@@ -45,6 +49,7 @@ import {
   computeProfileHash,
   computeReportHash,
   daysBetweenIso,
+  decidePreflight,
   evaluateStandingScore,
   extractSignableReportPayload,
   generateEd25519KeyPair,
@@ -54,8 +59,11 @@ import {
   isStandingError,
   reportHashToBytes32,
   sha256Prefixed,
+  signCanonicalPayload,
   signReport,
   uint8ToGrade,
+  verifyCanonicalPayload,
+  verifyCredentialSignature,
   verifyLinkAgentSignature,
   verifyReport,
   type AuthorityStats,
@@ -66,6 +74,7 @@ import {
   type IdentityStats,
   type PaymentStats,
   type PerformanceStats,
+  type PrincipalCreditMember,
   type ReportV1,
   type ScoringEvaluationResult,
   type ScoringEvidenceInput,
@@ -1183,6 +1192,234 @@ export async function runSimulation(
     );
   };
 
+  const verifyIntegrationInvariants = (
+    report: ReportV1,
+    verifyAtMs: number
+  ): void => {
+    const perJobUsd = report.exposureLimit.perJobUsd;
+    const monthlyUsd = report.exposureLimit.monthlyUsd;
+    const requestedUsd = prng.nextInt(0, Math.max(25, perJobUsd * 2 + 10));
+    const baseDecision = decidePreflight({
+      amountUsd: requestedUsd,
+      purpose: "data_purchase",
+      nowMs: verifyAtMs,
+      report,
+    });
+
+    check(
+      "INV14_PREFLIGHT_NEVER_EXCEEDS_LIMIT",
+      baseDecision.approvedUsd <= perJobUsd,
+      `approved=${baseDecision.approvedUsd} perJob=${perJobUsd}`
+    );
+    check(
+      "INV14_PREFLIGHT_NEVER_EXCEEDS_REQUEST",
+      baseDecision.approvedUsd <= requestedUsd,
+      `approved=${baseDecision.approvedUsd} requested=${requestedUsd}`
+    );
+    if (perJobUsd === 0) {
+      check(
+        "INV14_PREFLIGHT_ZERO_LIMIT_DENIES",
+        baseDecision.decision === "deny" && baseDecision.approvedUsd === 0,
+        `perJob=0 decision=${baseDecision.decision} approved=${baseDecision.approvedUsd}`
+      );
+    } else {
+      const withinUsd = prng.nextInt(0, perJobUsd);
+      const allowDecision = decidePreflight({
+        amountUsd: withinUsd,
+        purpose: "data_purchase",
+        nowMs: verifyAtMs,
+        report,
+      });
+      check(
+        "INV14_PREFLIGHT_ALLOW_WITHIN_LIMIT",
+        allowDecision.decision === "allow" && allowDecision.approvedUsd === withinUsd,
+        `within=${withinUsd} perJob=${perJobUsd} decision=${allowDecision.decision}`
+      );
+    }
+
+    const expiredDecision = decidePreflight({
+      amountUsd: Math.min(1, perJobUsd),
+      purpose: "data_purchase",
+      nowMs: Date.parse(report.expiresAt) + 1_000,
+      report,
+    });
+    check(
+      "INV14_PREFLIGHT_EXPIRED_DENIES",
+      expiredDecision.decision === "deny" && expiredDecision.approvedUsd === 0,
+      `expired decision=${expiredDecision.decision} approved=${expiredDecision.approvedUsd}`
+    );
+
+    const mandateHash = prng.nextNonZeroBytes32();
+    const mandateExpiresSec = Math.floor((verifyAtMs + 86_400_000) / MS_PER_SECOND);
+    const deniedActionDecision = decidePreflight({
+      amountUsd: Math.min(1, perJobUsd),
+      purpose: "unauthorized_action",
+      nowMs: verifyAtMs,
+      report,
+      mandate: {
+        mandateHash,
+        maxPerJobUsd: Math.max(1, perJobUsd),
+        allowedActions: ["data_purchase"],
+        expiresAtSec: mandateExpiresSec,
+      },
+    });
+    check(
+      "INV14_PREFLIGHT_MANDATE_ACTION_DENIES",
+      deniedActionDecision.decision === "deny" &&
+        deniedActionDecision.approvedUsd === 0 &&
+        deniedActionDecision.mandateStatus === "denied_action",
+      `mandate action decision=${deniedActionDecision.decision} status=${deniedActionDecision.mandateStatus}`
+    );
+
+    const tighterCap = perJobUsd > 1 ? Math.floor(perJobUsd / 2) : 0;
+    const cappedDecision = decidePreflight({
+      amountUsd: Math.max(1, perJobUsd),
+      purpose: "data_purchase",
+      nowMs: verifyAtMs,
+      report,
+      mandate: {
+        mandateHash,
+        maxPerJobUsd: tighterCap,
+        allowedActions: ["data_purchase"],
+        expiresAtSec: mandateExpiresSec,
+      },
+    });
+    check(
+      "INV14_PREFLIGHT_MANDATE_CAP_RESPECTED",
+      cappedDecision.approvedUsd <= tighterCap,
+      `approved=${cappedDecision.approvedUsd} tighterCap=${tighterCap}`
+    );
+
+    const signingKey = keyRing.getActiveSigningKey(verifyAtMs);
+    const receiptBody = {
+      version: STANDING_PREFLIGHT_VERSION,
+      receiptId: nextDetId("pf"),
+      nonce: prng.nextNonZeroBytes32().slice(2, 34),
+      requester: null,
+      subject: {
+        agentId: report.subject.agentId,
+        address: report.subject.address,
+      },
+      decision: baseDecision.decision,
+      amountUsd: requestedUsd,
+      approvedUsd: baseDecision.approvedUsd,
+      perJobUsd: baseDecision.perJobUsd,
+      monthlyUsd: baseDecision.monthlyUsd,
+      confidence: baseDecision.confidence,
+      coldStart: baseDecision.coldStart,
+      mandateStatus: baseDecision.mandateStatus,
+      mandateHash: baseDecision.mandateHash,
+      purpose: "data_purchase",
+      reportId: report.reportId,
+      reportHash: report.reportHash,
+      reasons: baseDecision.reasons,
+      issuedAt: new Date(verifyAtMs).toISOString(),
+      expiresAt: new Date(
+        verifyAtMs + PREFLIGHT_RECEIPT_TTL_SECONDS * MS_PER_SECOND
+      ).toISOString(),
+    };
+    const receiptEnvelope = signCanonicalPayload(receiptBody, signingKey);
+    const receiptValid = verifyCanonicalPayload(
+      receiptBody,
+      receiptEnvelope.signature,
+      signingKey.publicKeyPem
+    );
+    check(
+      "INV14_RECEIPT_VERIFIES",
+      receiptValid === true,
+      `receiptId=${receiptBody.receiptId}`
+    );
+    const tamperedReceiptBody = {
+      ...receiptBody,
+      approvedUsd: receiptBody.approvedUsd + 1,
+    };
+    const receiptTamperValid = verifyCanonicalPayload(
+      tamperedReceiptBody,
+      receiptEnvelope.signature,
+      signingKey.publicKeyPem
+    );
+    check(
+      "INV14_RECEIPT_TAMPER_REJECTED",
+      receiptTamperValid === false,
+      `receiptId=${receiptBody.receiptId}`
+    );
+
+    const credBody = buildCredentialBody(report);
+    const credEnvelope = signCanonicalPayload(credBody, signingKey);
+    const signedCred = { ...credBody, signature: credEnvelope.signature };
+    check(
+      "INV15_CREDENTIAL_HASH_MATCHES",
+      credBody.reportHash === report.reportHash &&
+        verifyCredentialSignature(signedCred, signingKey.publicKeyPem) === true,
+      `reportId=${report.reportId}`
+    );
+    const tamperedCred = {
+      ...signedCred,
+      score: signedCred.score === SCORE_MAX ? SCORE_MAX - 1 : signedCred.score + 1,
+    };
+    check(
+      "INV15_CREDENTIAL_TAMPER_REJECTED",
+      verifyCredentialSignature(tamperedCred, signingKey.publicKeyPem) === false,
+      `reportId=${report.reportId}`
+    );
+    check(
+      "INV15_CREDENTIAL_EXPIRY_BOUNDED",
+      Date.parse(credBody.expiresAt) <= Date.parse(report.expiresAt),
+      `credExp=${credBody.expiresAt} reportExp=${report.expiresAt}`
+    );
+
+    const fleetCountSample = prng.nextInt(2, 6);
+    const fleetMembers: PrincipalCreditMember[] = [];
+    let expectedSum = 0;
+    let expectedMax = 0;
+    for (let k = 0; k < fleetCountSample; k += 1) {
+      const salt = prng.nextNonZeroBytes32();
+      const memberKey = computeAgentKey(
+        report.subject.agentId,
+        report.subject.address,
+        salt
+      );
+      fleetMembers.push({
+        agentKey: memberKey,
+        name: `fleet-${k}`,
+        reportBinding: k === 0 ? "agent_key" : "principal",
+        perJobUsd,
+        monthlyUsd,
+        score: report.score,
+        grade: report.grade,
+        confidence: report.confidence,
+        reportId: report.reportId,
+        reportHash: report.reportHash,
+        anchorTxHash: report.onchainAnchor?.txHash ?? null,
+      });
+      expectedSum += monthlyUsd;
+      if (perJobUsd > expectedMax) {
+        expectedMax = perJobUsd;
+      }
+    }
+    const activeFleetCount = fleetMembers.length + prng.nextInt(0, 2);
+    const creditSummary = aggregatePrincipalCredit({
+      principal: report.subject.address,
+      agentId: report.subject.agentId,
+      activeFleetCount,
+      principalPerJobUsd: perJobUsd,
+      principalMonthlyUsd: monthlyUsd,
+      members: fleetMembers,
+      nowIso: new Date(verifyAtMs).toISOString(),
+    });
+    check(
+      "INV15_PRINCIPAL_AGGREGATE_EXACT",
+      creditSummary.fleetCount === fleetMembers.length &&
+        creditSummary.activeFleetCount >= creditSummary.fleetCount &&
+        creditSummary.allocatedMonthlySumUsd === expectedSum &&
+        creditSummary.allocatedPerJobMaxUsd === expectedMax &&
+        creditSummary.aggregateMonthlyUsd === Math.min(monthlyUsd, expectedSum) &&
+        creditSummary.aggregatePerJobUsd === Math.min(perJobUsd, expectedMax) &&
+        creditSummary.aggregateMonthlyUsd <= monthlyUsd,
+      `fleet=${creditSummary.fleetCount} aggMonthly=${creditSummary.aggregateMonthlyUsd} principalMonthly=${monthlyUsd}`
+    );
+  };
+
   const verifyX402Tx = (
     txHash: TxHash,
     expectedPayer: EthereumAddress,
@@ -1403,6 +1640,7 @@ export async function runSimulation(
     const signingKey = keyRing.getActiveSigningKey(simNowMs);
     const signedReport = signReport(unsignedReport, signingKey);
     verifyReportCryptoInvariants(signedReport, simNowMs);
+    verifyIntegrationInvariants(signedReport, simNowMs);
 
     storage.insertReport(signedReport, agentKey ?? null);
     storage.recordPaymentAndReportPurchase({

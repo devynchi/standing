@@ -184,23 +184,70 @@ Verify any report offline at [standing-web-chi.vercel.app/verify](https://standi
 
 ---
 
+## Integration API
+
+The principal aggregate is a principal-bounded summary of existing limits (registering additional fleet keys does not multiply credit capacity), not a new underwriting decision. Preflight receipts are advisory, enforce active principal `StandingMandate` caps/actions when present, and expire in 5 minutes; callers should enforce `approvedUsd` (which reflects any tighter mandate cap) rather than the base report's `perJobUsd`. Free signed preflight receipts and compact credentials cover gating and AgentCard portability, while paid `0.25 USDT` x402 reports provide full underwriting evidence (`subscores`, `evidence[]`, and `recordCheck` auditability).
+
+```bash
+# 1. Preflight decision (allow / cap / deny) + 5-minute Ed25519-signed receipt
+curl -s -X POST https://standing-bsc-api.fly.dev/v1/preflight \
+  -H "Content-Type: application/json" \
+  -d '{"agentId":"8026719333883798516408653160943567781687389279024736404145367338204423011170","amountUsd":50,"purpose":"data_purchase"}'
+
+# 2. Verify a signed preflight receipt
+curl -s -X POST https://standing-bsc-api.fly.dev/v1/preflight/verify \
+  -H "Content-Type: application/json" \
+  -d @receipt.json
+
+# 3. Principal-bounded aggregate fleet credit summary
+curl -s https://standing-bsc-api.fly.dev/v1/principals/0x97ecf96ae2ef005f7300ab508c035357d0e720df/credit
+
+# 4. Compact (<2KB) Ed25519-signed credential for A2A AgentCards + verification
+curl -s https://standing-bsc-api.fly.dev/v1/credential/8026719333883798516408653160943567781687389279024736404145367338204423011170
+curl -s -X POST https://standing-bsc-api.fly.dev/v1/credential/verify \
+  -H "Content-Type: application/json" \
+  -d @credential.json
+```
+
+Example A2A `AgentCard` embedding a signed Standing credential under `standing`:
+
+```json
+{
+  "name": "bnb-research-agent",
+  "url": "https://agent.example.com",
+  "standing": {
+    "version": "standing.credential.v1",
+    "score": 575,
+    "grade": "B",
+    "exposureLimit": { "perJobUsd": 15, "monthlyUsd": 60, "currency": "USD" },
+    "reportHash": "sha256:...",
+    "expiresAt": "2026-12-06T09:00:00.000Z",
+    "signature": { "alg": "Ed25519", "kid": "standing-2026-q4", "value": "..." }
+  }
+}
+```
+
+---
+
 ## API & MCP Reference
 
-### REST API (`27` routes)
+### REST API (`32` routes)
 
 | Group | Endpoints | Auth |
 |---|---|---|
 | **Public Discovery** | `GET /health`, `GET /.well-known/standing-keys.json`, `GET /v1/methodology`, `GET /v1/stats`, `GET /v1/agents`, `GET /v1/agents/:id`, `GET /v1/agents/:id/score`, `GET /badge/:id.svg` | Public |
+| **Preflight & Credentials** | `POST /v1/preflight`, `POST /v1/preflight/verify`, `GET /v1/credential/:agentId`, `POST /v1/credential/verify`, `GET /v1/principals/:address/credit` | Public |
 | **Paid Reports & Verify** | `GET /v1/agents/:id/report`, `GET /v1/reports/:id`, `GET /v1/reports/:id/preview`, `POST /v1/reports/verify`, `POST /v1/reports/:id/verify`, `POST /v1/reports/:id/check` | x402 USDT (paid) / Public (verify, check) |
 | **Claim & Handoff** | `POST /v1/claim/handoff`, `GET /v1/claim/handoff/:id`, `POST /v1/claim/nonce`, `POST /v1/claim/verify` | EIP-712 `LinkAgent` |
 | **Fleet & Principal** | `POST /v1/fleet/register`, `GET /v1/principals/:id/fleet`, `GET /v1/fleet/:agentKey`, `POST /v1/mandate`, `GET /v1/dashboard` | `stk_` API key or session cookie |
 | **Watchlist & MCP** | `POST /v1/watch`, `DELETE /v1/watch/:agentId`, `GET /v1/watchlist`, `POST /mcp` | Session / API key (watch), Public/x402 (MCP) |
 
-### MCP Tools (`6` tools)
+### MCP Tools (`7` tools)
 
 | Tool | Access | Purpose |
 |---|---|---|
 | `standing_get_score` | Free | Score, grade, confidence, USD exposure limit, reason codes |
+| `standing_guard` | Free | Preflight `allow`/`cap`/`deny` decision + 5-minute Ed25519-signed receipt |
 | `standing_get_report` | x402 (`$0.25` USDT) | Full Ed25519-signed `standing.report.v1` (returns 402 challenge when unpaid) |
 | `standing_verify_report` | Free | Verifies JCS SHA-256 hash, TTL, and Ed25519 signature |
 | `standing_list_agents` | Free | Filters agent directory by grade, score, status |
