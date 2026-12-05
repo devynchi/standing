@@ -236,6 +236,12 @@ await guard.guardAction(
 );
 ```
 
+Run the live end-to-end consumer proof against Railway production (verifies discovery, offline Ed25519 credential signature, an approved gated transfer, an over-limit block, and a recipient-mismatch block):
+
+```bash
+pnpm guard:demo
+```
+
 Example A2A `AgentCard` embedding a signed Standing credential under `standing`:
 
 ```json

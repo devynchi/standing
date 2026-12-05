@@ -16,7 +16,8 @@
     "api:dev": "pnpm --filter @standing/api dev",
     "web:dev": "pnpm --filter @standing/web dev",
     "indexer:run": "pnpm --filter @standing/indexer start",
-    "seed": "pnpm --filter @standing/api seed"
+    "seed": "pnpm --filter @standing/api seed",
+    "guard:demo": "pnpm --filter @standing/guard build && node packages/standing-guard/dist/demo.js"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
