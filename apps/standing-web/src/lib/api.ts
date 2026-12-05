@@ -12,9 +12,13 @@ import type {
   MethodologySpec,
   OnchainAnchor,
   PaymentProof,
+  PreflightDecision,
+  PreflightMandateStatus,
+  PreflightReceipt,
   ReasonCode,
   ReportV1,
   ReportVerifyResult,
+  StandingCredential,
   StandingKeysDocument,
   StatsProof,
   Subscores,
@@ -971,4 +975,98 @@ export async function getStandingKeys(): Promise<ApiResult<StandingKeysDocument>
 
 export function getBadgeUrl(agentId: string): string {
   return `${getApiBaseUrl()}/badge/${encodeURIComponent(agentId)}.svg`;
+}
+
+export interface PreflightApiResponse {
+  decision: {
+    decision: PreflightDecision;
+    approvedUsd: number;
+    perJobUsd: number;
+    monthlyUsd: number;
+    confidence: number;
+    coldStart: boolean;
+    mandateStatus: PreflightMandateStatus;
+    mandateHash: `0x${string}` | null;
+    reasons: ReasonCode[];
+  };
+  receipt: PreflightReceipt;
+}
+
+export interface PrincipalCreditMemberView {
+  agentKey: `0x${string}`;
+  name: string;
+  reportBinding: "principal" | "agent_key";
+  perJobUsd: number;
+  monthlyUsd: number;
+  score: number;
+  grade: Grade;
+  confidence: number;
+  reportId: string;
+  reportHash: string;
+  anchorTxHash: `0x${string}` | null;
+}
+
+export interface PrincipalCreditResponse {
+  principal: `0x${string}`;
+  agentId: string;
+  activeFleetCount: number;
+  fleetCount: number;
+  principalPerJobUsd: number;
+  principalMonthlyUsd: number;
+  allocatedPerJobMaxUsd: number;
+  allocatedMonthlySumUsd: number;
+  aggregatePerJobUsd: number;
+  aggregateMonthlyUsd: number;
+  concentration: {
+    fleetCount: number;
+    warning: boolean;
+  };
+  members: PrincipalCreditMemberView[];
+  computedAt: string;
+}
+
+export async function runPreflight(payload: {
+  agentId: string;
+  amountUsd: number;
+  purpose: string;
+  requester?: `0x${string}`;
+}): Promise<ApiResult<PreflightApiResponse>> {
+  return requestJson<PreflightApiResponse>("/v1/preflight", {
+    method: "POST",
+    body: payload,
+  });
+}
+
+export async function verifyPreflightOnline(
+  payload: unknown
+): Promise<ApiResult<{ valid: boolean; reason: string }>> {
+  return requestJson<{ valid: boolean; reason: string }>("/v1/preflight/verify", {
+    method: "POST",
+    body: payload,
+  });
+}
+
+export async function getAgentCredential(
+  agentId: string
+): Promise<ApiResult<StandingCredential>> {
+  return requestJson<StandingCredential>(
+    `/v1/credential/${encodeURIComponent(agentId)}`
+  );
+}
+
+export async function verifyCredentialOnline(
+  payload: unknown
+): Promise<ApiResult<{ valid: boolean; reason: string }>> {
+  return requestJson<{ valid: boolean; reason: string }>("/v1/credential/verify", {
+    method: "POST",
+    body: payload,
+  });
+}
+
+export async function getPrincipalCredit(
+  address: string
+): Promise<ApiResult<PrincipalCreditResponse>> {
+  return requestJson<PrincipalCreditResponse>(
+    `/v1/principals/${encodeURIComponent(address)}/credit`
+  );
 }

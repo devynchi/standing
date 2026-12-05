@@ -9,6 +9,7 @@ import { ReasonCodeList } from "@/components/ReasonCodeList";
 import { EvidenceTimeline } from "@/components/EvidenceTimeline";
 import { BadgePreview } from "@/components/BadgePreview";
 import { AgentProfileActions } from "@/components/AgentProfileActions";
+import { AgentIntegrationPanel } from "@/components/AgentIntegrationPanel";
 import {
   bscScanAddressUrl,
   bscScanTxUrl,
@@ -311,6 +312,17 @@ export default async function AgentProfilePage({ params }: AgentProfilePageProps
               </div>
             )}
           </section>
+
+          <AgentIntegrationPanel
+            agentId={scoreSummary.agentId}
+            agentName={
+              scoreSummary.agentName ??
+              agent.agentName ??
+              `Agent #${truncateAgentId(scoreSummary.agentId)}`
+            }
+            principalAddress={scoreSummary.address}
+            defaultPerJobUsd={scoreSummary.exposureLimit.perJobUsd}
+          />
 
           <EvidenceTimeline evidence={evidence} />
         </div>

@@ -4,14 +4,82 @@ import { useEffect, useState, type ChangeEvent } from "react";
 import {
   STANDING_KEYS_VERSION,
   computeReportHashAsync,
-  verifyReportOffline,
+  detectArtifactKind,
+  verifyArtifactOffline,
+  type Grade,
+  type PreflightReceipt,
   type ReportV1,
   type ReportVerifyResult,
+  type StandingArtifactKind,
+  type StandingCredential,
   type StandingKeysDocument,
 } from "@standing/core/browser";
-import { getStandingKeys, verifyReportOnline } from "@/lib/api";
+import {
+  getStandingKeys,
+  verifyCredentialOnline,
+  verifyPreflightOnline,
+  verifyReportOnline,
+} from "@/lib/api";
 import { GradeBadge } from "@/components/GradeBadge";
 import { formatUtcTimestamp, truncateAgentId } from "@/lib/format";
+
+interface ArtifactPreview {
+  kind: StandingArtifactKind;
+  agentId: string;
+  score?: number;
+  grade?: Grade;
+  decision?: string;
+  approvedUsd?: number;
+  purpose?: string;
+  mandateStatus?: string;
+}
+
+const ARTIFACT_LABELS: Readonly<Record<StandingArtifactKind, string>> = {
+  report: "standing.report.v1",
+  preflight: "standing.preflight.v1",
+  credential: "standing.credential.v1",
+  unknown: "unrecognized",
+};
+
+function extractPreview(raw: unknown, kind: StandingArtifactKind): ArtifactPreview | null {
+  if (typeof raw !== "object" || raw === null) {
+    return null;
+  }
+  if (kind === "report") {
+    const r = raw as Partial<ReportV1>;
+    return {
+      kind,
+      agentId: r.subject?.agentId ?? "",
+      score: r.score,
+      grade: r.grade,
+    };
+  }
+  if (kind === "credential") {
+    const c = raw as Partial<StandingCredential>;
+    return {
+      kind,
+      agentId: c.subject?.agentId ?? "",
+      score: c.score,
+      grade: c.grade,
+    };
+  }
+  if (kind === "preflight") {
+    const inner = (
+      "receipt" in (raw as Record<string, unknown>)
+        ? (raw as { receipt: Partial<PreflightReceipt> }).receipt
+        : (raw as Partial<PreflightReceipt>)
+    );
+    return {
+      kind,
+      agentId: inner.subject?.agentId ?? "",
+      decision: inner.decision,
+      approvedUsd: inner.approvedUsd,
+      purpose: inner.purpose,
+      mandateStatus: inner.mandateStatus,
+    };
+  }
+  return null;
+}
 
 export default function VerifyPage() {
   const [reportText, setReportText] = useState("");
@@ -21,10 +89,16 @@ export default function VerifyPage() {
   const [enforceTtl, setEnforceTtl] = useState(true);
   const [keysStatus, setKeysStatus] = useState<string>("Loading /.well-known/standing-keys.json...");
 
+  const [detectedKind, setDetectedKind] = useState<StandingArtifactKind>("unknown");
   const [offlineResult, setOfflineResult] = useState<ReportVerifyResult | null>(null);
   const [computedHash, setComputedHash] = useState<string | null>(null);
-  const [parsedPreview, setParsedPreview] = useState<ReportV1 | null>(null);
-  const [onlineResult, setOnlineResult] = useState<ReportVerifyResult | null>(null);
+  const [parsedPreview, setParsedPreview] = useState<ArtifactPreview | null>(null);
+  const [onlineResult, setOnlineResult] = useState<{
+    valid: boolean;
+    reason?: string;
+    endpoint: string;
+    verifiedAt: string;
+  } | null>(null);
   const [onlineError, setOnlineError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -102,10 +176,11 @@ export default function VerifyPage() {
     setComputedHash(null);
     setParsedPreview(null);
 
-    let rawReport: unknown;
+    let rawInput: unknown;
     try {
-      rawReport = JSON.parse(reportText);
+      rawInput = JSON.parse(reportText);
     } catch {
+      setDetectedKind("unknown");
       setOfflineResult({
         valid: false,
         reason: "INVALID_JSON_INPUT",
@@ -115,12 +190,17 @@ export default function VerifyPage() {
       return;
     }
 
-    try {
-      const hashInfo = await computeReportHashAsync(rawReport as ReportV1);
-      setComputedHash(hashInfo.reportHash);
-      setParsedPreview(rawReport as ReportV1);
-    } catch {
-      setComputedHash(null);
+    const kind = detectArtifactKind(rawInput);
+    setDetectedKind(kind);
+    setParsedPreview(extractPreview(rawInput, kind));
+
+    if (kind === "report") {
+      try {
+        const hashInfo = await computeReportHashAsync(rawInput as ReportV1);
+        setComputedHash(hashInfo.reportHash);
+      } catch {
+        setComputedHash(null);
+      }
     }
 
     const keysDoc = resolveKeysDocument();
@@ -134,47 +214,95 @@ export default function VerifyPage() {
       return;
     }
 
-    const res = await verifyReportOffline(rawReport, keysDoc, { enforceTtl });
-    setOfflineResult(res);
+    const { result } = await verifyArtifactOffline(rawInput, keysDoc, { enforceTtl });
+    setOfflineResult(result);
     setBusy(false);
   }
 
   async function handleVerifyOnline() {
     setOnlineError(null);
     setOnlineResult(null);
-    let rawReport: ReportV1;
+    let rawInput: unknown;
     try {
-      rawReport = JSON.parse(reportText) as ReportV1;
+      rawInput = JSON.parse(reportText);
     } catch {
-      setOnlineError("Report JSON is malformed.");
+      setOnlineError("Artifact JSON is malformed.");
       return;
     }
+
+    const kind = detectArtifactKind(rawInput);
+    setDetectedKind(kind);
+    setParsedPreview(extractPreview(rawInput, kind));
     setBusy(true);
-    const res = await verifyReportOnline(rawReport);
+
+    if (kind === "preflight") {
+      const res = await verifyPreflightOnline(rawInput);
+      setBusy(false);
+      if (!res.ok || !res.data) {
+        setOnlineError(res.error?.message ?? "Online preflight verification failed.");
+        return;
+      }
+      setOnlineResult({
+        valid: res.data.valid,
+        reason: res.data.reason,
+        endpoint: "/v1/preflight/verify",
+        verifiedAt: new Date().toISOString(),
+      });
+      return;
+    }
+
+    if (kind === "credential") {
+      const res = await verifyCredentialOnline(rawInput);
+      setBusy(false);
+      if (!res.ok || !res.data) {
+        setOnlineError(res.error?.message ?? "Online credential verification failed.");
+        return;
+      }
+      setOnlineResult({
+        valid: res.data.valid,
+        reason: res.data.reason,
+        endpoint: "/v1/credential/verify",
+        verifiedAt: new Date().toISOString(),
+      });
+      return;
+    }
+
+    const res = await verifyReportOnline(rawInput as ReportV1);
     setBusy(false);
     if (!res.ok || !res.data) {
       setOnlineError(res.error?.message ?? "Online verification endpoint failed.");
       return;
     }
-    setOnlineResult(res.data);
+    setOnlineResult({
+      valid: res.data.valid,
+      reason: res.data.reason,
+      endpoint: "/v1/reports/verify",
+      verifiedAt: res.data.verifiedAt,
+    });
   }
 
   return (
     <div className="stack-lg">
       <div className="page-header">
         <div className="page-eyebrow">CRYPTOGRAPHIC VERIFICATION · WEBCRYPTO Ed25519 + RFC 8785 JCS</div>
-        <h1 className="page-title">Offline Credit Report Verifier</h1>
+        <h1 className="page-title">Offline Artifact Verifier</h1>
         <p className="page-subtitle">
-          Verify any <code className="mono">standing.report.v1</code> JSON locally in your browser
-          using WebCrypto Ed25519 and RFC 8785 JCS SHA-256 canonicalization — zero server trust
-          required. Optionally cross-check against <code className="mono">POST /v1/reports/verify</code>.
+          Verify any <code className="mono">standing.report.v1</code> report,{" "}
+          <code className="mono">standing.preflight.v1</code> receipt (or full preflight response),
+          or <code className="mono">standing.credential.v1</code> AgentCard credential locally in
+          your browser using WebCrypto Ed25519 — zero server trust required.
         </p>
       </div>
 
       <div className="grid-2">
-        <section className="card stack-md" aria-label="Report JSON input">
+        <section className="card stack-md" aria-label="Artifact JSON input">
           <div className="card-header" style={{ marginBottom: 0 }}>
-            <h2 className="card-title">1. Standing Report JSON</h2>
+            <div className="row-gap">
+              <h2 className="card-title">1. Signed Artifact JSON</h2>
+              {detectedKind !== "unknown" && (
+                <span className="pill">{ARTIFACT_LABELS[detectedKind]}</span>
+              )}
+            </div>
             <label className="btn btn-sm" style={{ cursor: "pointer" }}>
               Upload .json
               <input
@@ -187,13 +315,13 @@ export default function VerifyPage() {
           </div>
 
           <label htmlFor="verify-report-json" className="sr-only">
-            Paste standing.report.v1 JSON
+            Paste standing.report.v1, standing.preflight.v1, or standing.credential.v1 JSON
           </label>
           <textarea
             id="verify-report-json"
             className="textarea"
             rows={15}
-            placeholder='{"version":"standing.report.v1","reportId":"rpt_...", ...}'
+            placeholder='Paste standing.report.v1, standing.preflight.v1 (or {decision, receipt}), or standing.credential.v1 JSON...'
             value={reportText}
             onChange={(e) => setReportText(e.target.value)}
           />
@@ -205,7 +333,7 @@ export default function VerifyPage() {
                 checked={enforceTtl}
                 onChange={(e) => setEnforceTtl(e.target.checked)}
               />
-              Enforce 24-hour report TTL expiry
+              Enforce artifact TTL expiry
             </label>
 
             <div className="row-gap">
@@ -269,7 +397,7 @@ export default function VerifyPage() {
                   id="single-kid"
                   className="input mono"
                   type="text"
-                  placeholder="standing-2026-11"
+                  placeholder="standing-2026-12"
                   value={singleKid}
                   onChange={(e) => setSingleKid(e.target.value)}
                 />
@@ -301,25 +429,37 @@ export default function VerifyPage() {
                 : "OFFLINE VERIFICATION FAILED:"}
             </strong>{" "}
             {offlineResult.valid
-              ? "Canonical RFC 8785 JCS SHA-256 hash matches and Ed25519 signature verified locally in WebCrypto."
+              ? `Canonical RFC 8785 JCS payload and Ed25519 signature for ${ARTIFACT_LABELS[detectedKind]} verified locally in WebCrypto.`
               : `Reason: ${offlineResult.reason ?? "UNKNOWN_ERROR"}`}
           </div>
 
           <div className="kv-grid">
             <div className="kv-item">
+              <div className="kv-label">Artifact Type</div>
+              <div className="kv-value mono">{ARTIFACT_LABELS[detectedKind]}</div>
+            </div>
+            <div className="kv-item">
               <div className="kv-label">Verified At</div>
               <div className="kv-value">{formatUtcTimestamp(offlineResult.verifiedAt)}</div>
             </div>
             <div className="kv-item">
-              <div className="kv-label">Computed Canonical Hash</div>
+              <div className="kv-label">Bound Report Hash</div>
               <div className="kv-value">{computedHash ?? offlineResult.reportHash ?? "N/A"}</div>
             </div>
-            {parsedPreview && (
+            {parsedPreview && parsedPreview.kind === "preflight" && (
               <div className="kv-item">
-                <div className="kv-label">Report Subject &amp; Score</div>
+                <div className="kv-label">Preflight Decision</div>
+                <div className="kv-value mono">
+                  {(parsedPreview.decision ?? "").toUpperCase()} · ${parsedPreview.approvedUsd ?? 0} USD · {parsedPreview.purpose ?? ""} ({parsedPreview.mandateStatus ?? "none"})
+                </div>
+              </div>
+            )}
+            {parsedPreview && parsedPreview.kind !== "preflight" && (
+              <div className="kv-item">
+                <div className="kv-label">Subject &amp; Score</div>
                 <div className="row-gap" style={{ marginTop: "4px" }}>
                   <span className="mono">
-                    Agent #{truncateAgentId(parsedPreview.subject?.agentId ?? "")} · {parsedPreview.score}
+                    Agent #{truncateAgentId(parsedPreview.agentId)} · {parsedPreview.score ?? "—"}
                   </span>
                   {parsedPreview.grade && <GradeBadge grade={parsedPreview.grade} size="sm" />}
                 </div>
@@ -334,8 +474,8 @@ export default function VerifyPage() {
           <div className={onlineResult.valid ? "banner-success" : "banner-danger"} role="status">
             <strong>API Cross-Check ({onlineResult.valid ? "VALID" : "INVALID"}):</strong>{" "}
             {onlineResult.valid
-              ? `Confirmed by /v1/reports/verify at ${formatUtcTimestamp(onlineResult.verifiedAt)}.`
-              : `Rejected with reason: ${onlineResult.reason ?? "UNKNOWN"}`}
+              ? `Confirmed by ${onlineResult.endpoint} at ${formatUtcTimestamp(onlineResult.verifiedAt)}.`
+              : `Rejected by ${onlineResult.endpoint} with reason: ${onlineResult.reason ?? "UNKNOWN"}`}
           </div>
         </section>
       )}

@@ -1,7 +1,14 @@
-import { REPORT_TTL_SECONDS } from "./constants.js";
+import {
+  REPORT_TTL_SECONDS,
+  STANDING_CREDENTIAL_VERSION,
+  STANDING_PREFLIGHT_VERSION,
+  STANDING_REPORT_VERSION,
+} from "./constants.js";
 import { canonicalizeJson } from "./jcs.js";
 import {
+  PreflightReceiptSchema,
   ReportV1Schema,
+  StandingCredentialSchema,
   StandingKeysDocumentSchema,
   type ReportV1,
   type ReportVerifyResult,
@@ -198,5 +205,189 @@ export async function verifyReportOffline(
     valid: true,
     reportHash: report.reportHash,
     verifiedAt,
+  };
+}
+
+async function verifyCanonicalEd25519WebCrypto(
+  body: unknown,
+  signature: { alg: string; kid: string; value: string },
+  keysDoc: StandingKeysDocument
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const parsedKeys = StandingKeysDocumentSchema.safeParse(keysDoc);
+  if (!parsedKeys.success) {
+    return { ok: false, reason: "INVALID_KEYS_DOCUMENT" };
+  }
+  const keyEntry = parsedKeys.data.keys.find((k) => k.kid === signature.kid);
+  if (keyEntry === undefined) {
+    return { ok: false, reason: "UNKNOWN_SIGNING_KEY" };
+  }
+  if (signature.alg !== "Ed25519" || signature.value.length === 0) {
+    return { ok: false, reason: "INVALID_SIGNATURE" };
+  }
+  try {
+    const canonical = canonicalizeJson(body);
+    const spkiBytes = base64ToUint8Array(keyEntry.publicKeyBase64);
+    const cryptoKey = await globalThis.crypto.subtle.importKey(
+      "spki",
+      spkiBytes,
+      { name: "Ed25519" },
+      false,
+      ["verify"]
+    );
+    const sigBytes = base64ToUint8Array(signature.value);
+    const messageBytes = new TextEncoder().encode(canonical);
+    const ok = await globalThis.crypto.subtle.verify(
+      "Ed25519",
+      cryptoKey,
+      sigBytes,
+      messageBytes
+    );
+    if (!ok) {
+      return { ok: false, reason: "INVALID_SIGNATURE" };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, reason: "SIGNATURE_VERIFICATION_ERROR" };
+  }
+}
+
+export async function verifyPreflightReceiptOffline(
+  rawInput: unknown,
+  keysDoc: StandingKeysDocument,
+  options: { nowMs?: number; enforceTtl?: boolean } = {}
+): Promise<ReportVerifyResult> {
+  const nowMs = options.nowMs ?? Date.now();
+  const enforceTtl = options.enforceTtl ?? true;
+  const verifiedAt = new Date(nowMs).toISOString();
+
+  const candidate =
+    typeof rawInput === "object" && rawInput !== null && "receipt" in rawInput
+      ? (rawInput as { receipt: unknown }).receipt
+      : rawInput;
+
+  const parsed = PreflightReceiptSchema.safeParse(candidate);
+  if (!parsed.success) {
+    return { valid: false, reason: "INVALID_RECEIPT_SCHEMA", verifiedAt };
+  }
+  const receipt = parsed.data;
+  const { signature, ...body } = receipt;
+  const sigRes = await verifyCanonicalEd25519WebCrypto(body, signature, keysDoc);
+  if (!sigRes.ok) {
+    return {
+      valid: false,
+      reason: sigRes.reason,
+      reportHash: receipt.reportHash,
+      verifiedAt,
+    };
+  }
+  const expiresMs = Date.parse(receipt.expiresAt);
+  if (!Number.isFinite(expiresMs) || (enforceTtl && nowMs > expiresMs)) {
+    return {
+      valid: false,
+      reason: "RECEIPT_EXPIRED",
+      reportHash: receipt.reportHash,
+      verifiedAt,
+    };
+  }
+  return {
+    valid: true,
+    reportHash: receipt.reportHash,
+    verifiedAt,
+  };
+}
+
+export async function verifyCredentialOffline(
+  rawInput: unknown,
+  keysDoc: StandingKeysDocument,
+  options: { nowMs?: number; enforceTtl?: boolean } = {}
+): Promise<ReportVerifyResult> {
+  const nowMs = options.nowMs ?? Date.now();
+  const enforceTtl = options.enforceTtl ?? true;
+  const verifiedAt = new Date(nowMs).toISOString();
+
+  const parsed = StandingCredentialSchema.safeParse(rawInput);
+  if (!parsed.success) {
+    return { valid: false, reason: "INVALID_CREDENTIAL_SCHEMA", verifiedAt };
+  }
+  const cred = parsed.data;
+  const { signature, ...body } = cred;
+  const sigRes = await verifyCanonicalEd25519WebCrypto(body, signature, keysDoc);
+  if (!sigRes.ok) {
+    return {
+      valid: false,
+      reason: sigRes.reason,
+      reportHash: cred.reportHash,
+      verifiedAt,
+    };
+  }
+  const expiresMs = Date.parse(cred.expiresAt);
+  if (!Number.isFinite(expiresMs) || (enforceTtl && nowMs > expiresMs)) {
+    return {
+      valid: false,
+      reason: "CREDENTIAL_EXPIRED",
+      reportHash: cred.reportHash,
+      verifiedAt,
+    };
+  }
+  return {
+    valid: true,
+    reportHash: cred.reportHash,
+    verifiedAt,
+  };
+}
+
+export type StandingArtifactKind = "report" | "preflight" | "credential" | "unknown";
+
+export function detectArtifactKind(rawInput: unknown): StandingArtifactKind {
+  if (typeof rawInput !== "object" || rawInput === null) {
+    return "unknown";
+  }
+  const obj = rawInput as Record<string, unknown>;
+  if ("receipt" in obj && typeof obj["receipt"] === "object" && obj["receipt"] !== null) {
+    const inner = obj["receipt"] as Record<string, unknown>;
+    if (inner["version"] === STANDING_PREFLIGHT_VERSION) {
+      return "preflight";
+    }
+  }
+  if (obj["version"] === STANDING_REPORT_VERSION) {
+    return "report";
+  }
+  if (obj["version"] === STANDING_PREFLIGHT_VERSION) {
+    return "preflight";
+  }
+  if (obj["version"] === STANDING_CREDENTIAL_VERSION) {
+    return "credential";
+  }
+  return "unknown";
+}
+
+export async function verifyArtifactOffline(
+  rawInput: unknown,
+  keysDoc: StandingKeysDocument,
+  options: { nowMs?: number; enforceTtl?: boolean } = {}
+): Promise<{ kind: StandingArtifactKind; result: ReportVerifyResult }> {
+  const kind = detectArtifactKind(rawInput);
+  if (kind === "report") {
+    return { kind, result: await verifyReportOffline(rawInput, keysDoc, options) };
+  }
+  if (kind === "preflight") {
+    return {
+      kind,
+      result: await verifyPreflightReceiptOffline(rawInput, keysDoc, options),
+    };
+  }
+  if (kind === "credential") {
+    return {
+      kind,
+      result: await verifyCredentialOffline(rawInput, keysDoc, options),
+    };
+  }
+  return {
+    kind: "unknown",
+    result: {
+      valid: false,
+      reason: "UNRECOGNIZED_ARTIFACT_VERSION",
+      verifiedAt: new Date(options.nowMs ?? Date.now()).toISOString(),
+    },
   };
 }
