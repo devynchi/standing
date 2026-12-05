@@ -179,6 +179,24 @@ export interface StatsResponse extends StatsProof {
   isDemo?: boolean;
 }
 
+export function getStoredSessionToken(): string | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  try {
+    const localToken = window.localStorage.getItem("standing_session_token");
+    if (localToken && localToken.trim().length > 0) {
+      return localToken.trim();
+    }
+    const sessionToken = window.sessionStorage.getItem("standing_session_token");
+    if (sessionToken && sessionToken.trim().length > 0) {
+      return sessionToken.trim();
+    }
+  } catch {
+  }
+  return null;
+}
+
 function buildHeaders(options?: {
   apiKey?: string | null;
   paymentProof?: PaymentProof | string | null;
@@ -193,13 +211,10 @@ function buildHeaders(options?: {
   }
   if (options?.apiKey && options.apiKey.trim().length > 0) {
     headers["Authorization"] = `Bearer ${options.apiKey.trim()}`;
-  } else if (typeof window !== "undefined") {
-    try {
-      const sessionToken = window.sessionStorage.getItem("standing_session_token");
-      if (sessionToken && sessionToken.trim().length > 0) {
-        headers["Authorization"] = `Bearer ${sessionToken.trim()}`;
-      }
-    } catch {
+  } else {
+    const sessionToken = getStoredSessionToken();
+    if (sessionToken !== null) {
+      headers["Authorization"] = `Bearer ${sessionToken}`;
     }
   }
   if (options?.paymentProof) {
@@ -680,7 +695,9 @@ export async function pollClaimHandoff(
     typeof window !== "undefined"
   ) {
     try {
+      window.localStorage.setItem("standing_session_token", res.data.sessionToken);
       window.sessionStorage.setItem("standing_session_token", res.data.sessionToken);
+      window.localStorage.removeItem("standing_api_key");
     } catch {
     }
   }

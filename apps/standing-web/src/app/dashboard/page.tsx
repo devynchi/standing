@@ -15,6 +15,7 @@ import {
 import {
   getApiBaseUrl,
   getDashboard,
+  getStoredSessionToken,
   publishMandate,
   registerFleetAgent,
   removeWatch,
@@ -218,7 +219,23 @@ export default function DashboardPage() {
       setLoading(true);
       setError(null);
       setUnauthenticated(false);
-      const res = await getDashboard(saved || null);
+      let res = await getDashboard(saved || null);
+      if (
+        (!res.ok || !res.data) &&
+        res.status === 401 &&
+        saved.length > 0 &&
+        getStoredSessionToken() !== null
+      ) {
+        const fallbackRes = await getDashboard(null);
+        if (fallbackRes.ok && fallbackRes.data) {
+          res = fallbackRes;
+          setApiKey("");
+          try {
+            window.localStorage.removeItem("standing_api_key");
+          } catch {
+          }
+        }
+      }
       setLoading(false);
       if (!res.ok || !res.data) {
         setDashboard(null);
